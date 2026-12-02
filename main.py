@@ -1347,89 +1347,90 @@ class TradingBotOrchestrator:
                 max_candidates=self.max_candidates_for_ai,
             )
             selected_symbols = {candidate.symbol for candidate in top_candidates}
+            ranked_symbols = [candidate.symbol for candidate in top_candidates]
+        else:
+            ranked_symbols = []
 
-        outcomes: list[TickerPipelineOutcome] = []
-        for symbol in cleaned_symbols:
+        if ranked_symbols:
+            ranked_set = set(ranked_symbols)
+            execution_order = ranked_symbols + [
+                s for s in cleaned_symbols if s not in ranked_set
+            ]
+        else:
+            execution_order = list(cleaned_symbols)
+
+        outcomes_by_symbol: dict[str, TickerPipelineOutcome] = {}
+        for symbol in execution_order:
+            if symbol in outcomes_by_symbol:
+                continue
             if symbol in prefiltered_skip_outcomes:
-                outcomes.append(prefiltered_skip_outcomes[symbol])
+                outcomes_by_symbol[symbol] = prefiltered_skip_outcomes[symbol]
                 continue
             if self.skip_ai_on_prefilter_fail and symbol in held_symbols:
-                outcomes.append(
-                    TickerPipelineOutcome(
-                        symbol=symbol,
-                        stage_reached="portfolio_prefilter",
-                        status="skipped_already_held",
-                        approved=False,
-                        reasons=[f"Symbol {symbol} already held in portfolio (skipped LLM call)"],
-                    )
+                outcomes_by_symbol[symbol] = TickerPipelineOutcome(
+                    symbol=symbol,
+                    stage_reached="portfolio_prefilter",
+                    status="skipped_already_held",
+                    approved=False,
+                    reasons=[f"Symbol {symbol} already held in portfolio (skipped LLM call)"],
                 )
                 continue
             if symbol in pre_screen_errors:
-                outcomes.append(
-                    TickerPipelineOutcome(
-                        symbol=symbol,
-                        stage_reached="error",
-                        status="error",
-                        approved=False,
-                        reasons=[pre_screen_errors[symbol]],
-                    )
+                outcomes_by_symbol[symbol] = TickerPipelineOutcome(
+                    symbol=symbol,
+                    stage_reached="error",
+                    status="error",
+                    approved=False,
+                    reasons=[pre_screen_errors[symbol]],
                 )
                 continue
 
             pre_screened = pre_screened_map.get(symbol)
             if selected_symbols is not None and pre_screened is not None:
                 if not pre_screened.passed:
-                    outcomes.append(
-                        TickerPipelineOutcome(
-                            symbol=symbol,
-                            stage_reached="universe",
-                            status="rejected_universe",
-                            approved=False,
-                            reasons=list(pre_screened.rejection_reasons),
-                            screening_result=pre_screened,
-                        )
+                    outcomes_by_symbol[symbol] = TickerPipelineOutcome(
+                        symbol=symbol,
+                        stage_reached="universe",
+                        status="rejected_universe",
+                        approved=False,
+                        reasons=list(pre_screened.rejection_reasons),
+                        screening_result=pre_screened,
                     )
                     continue
                 if symbol in prefiltered_volume_reasons:
-                    outcomes.append(
-                        TickerPipelineOutcome(
-                            symbol=symbol,
-                            stage_reached="analyst_prefilter",
-                            status="rejected_analyst_prefilter",
-                            approved=False,
-                            reasons=[prefiltered_volume_reasons[symbol]],
-                            screening_result=pre_screened,
-                        )
+                    outcomes_by_symbol[symbol] = TickerPipelineOutcome(
+                        symbol=symbol,
+                        stage_reached="analyst_prefilter",
+                        status="rejected_analyst_prefilter",
+                        approved=False,
+                        reasons=[prefiltered_volume_reasons[symbol]],
+                        screening_result=pre_screened,
                     )
                     continue
                 if symbol not in selected_symbols:
-                    outcomes.append(
-                        TickerPipelineOutcome(
-                            symbol=symbol,
-                            stage_reached="universe_ranking",
-                            status="filtered_max_candidates",
-                            approved=False,
-                            reasons=[
-                                f"Outside top {self.max_candidates_for_ai} candidates for AI analysis"
-                            ],
-                            screening_result=pre_screened,
-                        )
+                    outcomes_by_symbol[symbol] = TickerPipelineOutcome(
+                        symbol=symbol,
+                        stage_reached="universe_ranking",
+                        status="filtered_max_candidates",
+                        approved=False,
+                        reasons=[
+                            f"Outside top {self.max_candidates_for_ai} candidates for AI analysis"
+                        ],
+                        screening_result=pre_screened,
                     )
                     continue
 
             min_cash = 15.0 if self.allow_fractional_shares else 100.0
             if remaining_cash is not None and remaining_cash < min_cash:
-                outcomes.append(
-                    TickerPipelineOutcome(
-                        symbol=symbol,
-                        stage_reached="cash_prefilter",
-                        status="skipped_insufficient_cash",
-                        approved=False,
-                        reasons=[
-                            f"Insufficient remaining cash (${remaining_cash:,.2f} < ${min_cash:,.2f}; skipped LLM call)"
-                        ],
-                        screening_result=pre_screened,
-                    )
+                outcomes_by_symbol[symbol] = TickerPipelineOutcome(
+                    symbol=symbol,
+                    stage_reached="cash_prefilter",
+                    status="skipped_insufficient_cash",
+                    approved=False,
+                    reasons=[
+                        f"Insufficient remaining cash (${remaining_cash:,.2f} < ${min_cash:,.2f}; skipped LLM call)"
+                    ],
+                    screening_result=pre_screened,
                 )
                 continue
 
@@ -1472,7 +1473,13 @@ class TradingBotOrchestrator:
                         avg_price=float(outcome.order_result.limit_price),
                     )
                 )
-            outcomes.append(outcome)
+            outcomes_by_symbol[symbol] = outcome
+
+        outcomes = [
+            outcomes_by_symbol[s]
+            for s in cleaned_symbols
+            if s in outcomes_by_symbol
+        ]
 
         return PipelineCycleReport(
             timestamp=now_ny,

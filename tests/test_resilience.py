@@ -1012,3 +1012,95 @@ def test_is_market_open_handles_black_friday_early_close() -> None:
     assert is_market_open(datetime(2026, 11, 27, 12, 59, tzinfo=NY_TIMEZONE)) is True
     assert is_market_open(datetime(2026, 11, 27, 13, 0, tzinfo=NY_TIMEZONE)) is False
     assert is_market_open(datetime(2026, 11, 20, 15, 30, tzinfo=NY_TIMEZONE)) is True
+
+
+def test_cycle_executes_top_ranked_candidate_first_for_limited_cash(tmp_path: Path) -> None:
+    from src.universe.models import TechnicalIndicators, UniverseScreeningResult
+
+    now_ny = datetime(2026, 12, 2, 10, 30, tzinfo=NY_TIMEZONE)
+    store = TradingAuditStore(tmp_path / "ranked_order.db")
+
+    # ALPHA appears first in list but has weaker trend/volume; BETA appears second but ranks #1
+    res_alpha = UniverseScreeningResult(
+        symbol="ALPHA",
+        passed=True,
+        quote=MarketQuote(
+            symbol="ALPHA",
+            price=100.0,
+            bid_price=99.95,
+            ask_price=100.05,
+            spread_pct=0.001,
+            volume=500_000,
+            source="iex",
+            timestamp=now_ny,
+        ),
+        indicators=TechnicalIndicators(
+            symbol="ALPHA",
+            current_price=100.0,
+            sma_200=98.0,
+            ema_20=99.5,
+            atr_14=2.0,
+            above_sma_200=True,
+            vix=15.0,
+            latest_volume=500_000,
+            avg_volume_20d=500_000,
+        ),
+    )
+    res_beta = UniverseScreeningResult(
+        symbol="BETA",
+        passed=True,
+        quote=MarketQuote(
+            symbol="BETA",
+            price=100.0,
+            bid_price=99.99,
+            ask_price=100.01,
+            spread_pct=0.0002,
+            volume=3_000_000,
+            source="iex",
+            timestamp=now_ny,
+        ),
+        indicators=TechnicalIndicators(
+            symbol="BETA",
+            current_price=100.0,
+            sma_200=80.0,
+            ema_20=98.0,
+            atr_14=3.0,
+            above_sma_200=True,
+            vix=15.0,
+            latest_volume=3_000_000,
+            avg_volume_20d=1_000_000,
+        ),
+    )
+
+    mock_screener = MagicMock()
+    mock_screener.screen_symbol.side_effect = lambda sym, **kw: res_alpha if sym == "ALPHA" else res_beta
+
+    processed_order: list[str] = []
+    bot = TradingBotOrchestrator(
+        screener=mock_screener,
+        audit_store=store,
+        max_candidates_for_ai=5,
+    )
+
+    def _fake_process(symbol: str, **kwargs):
+        from main import TickerPipelineOutcome
+
+        processed_order.append(symbol)
+        return TickerPipelineOutcome(
+            symbol=symbol,
+            stage_reached="analyst",
+            status="rejected_analyst",
+            approved=False,
+            reasons=["stub"],
+        )
+
+    bot._process_symbol = _fake_process  # type: ignore[method-assign]
+    report = bot.run_cycle(
+        symbols=["ALPHA", "BETA"],
+        now=now_ny,
+        enforce_market_hours=True,
+    )
+
+    assert processed_order == ["BETA", "ALPHA"]
+    assert [o.symbol for o in report.ticker_outcomes] == ["ALPHA", "BETA"]
+    store.close()
