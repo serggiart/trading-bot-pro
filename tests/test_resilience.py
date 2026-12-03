@@ -1104,3 +1104,29 @@ def test_cycle_executes_top_ranked_candidate_first_for_limited_cash(tmp_path: Pa
     assert processed_order == ["BETA", "ALPHA"]
     assert [o.symbol for o in report.ticker_outcomes] == ["ALPHA", "BETA"]
     store.close()
+
+
+def test_sqlite_store_retries_transient_unable_to_open_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+
+    db_file = tmp_path / "retry_audit.db"
+    store = TradingAuditStore(db_file)
+
+    real_connect = sqlite3.connect
+    calls = {"count": 0}
+
+    def flaky_connect(*args, **kwargs):
+        calls["count"] += 1
+        if calls["count"] <= 2:
+            raise sqlite3.OperationalError("unable to open database file")
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr("src.storage.database.sqlite3.connect", flaky_connect)
+    monkeypatch.setattr("src.storage.database.time.sleep", lambda _s: None)
+
+    conn = store._open_connection()
+    conn.close()
+    assert calls["count"] == 3
+    store.close()

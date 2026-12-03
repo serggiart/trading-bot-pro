@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
@@ -205,7 +206,7 @@ class TradingAuditStore:
         """Initialize the store, create schema/indexes, and enable WAL for file DBs."""
         raw_path = str(db_path)
         self._is_memory = raw_path == ":memory:" or raw_path.startswith("file::memory:")
-        self.db_path: str | Path = raw_path if self._is_memory else Path(db_path)
+        self.db_path: str | Path = raw_path if self._is_memory else Path(db_path).resolve()
         self._memory_conn: sqlite3.Connection | None = None
 
         if not self._is_memory:
@@ -231,12 +232,23 @@ class TradingAuditStore:
             self._memory_conn = None
 
     def _open_connection(self) -> sqlite3.Connection:
-        """Open a configured SQLite connection with row mapping."""
-        conn = sqlite3.connect(self.db_path, timeout=30.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON")
-        conn.execute("PRAGMA busy_timeout = 5000")
-        return conn
+        """Open a configured SQLite connection with transient OperationalError retry."""
+        last_exc: sqlite3.OperationalError | None = None
+        for attempt in range(4):
+            try:
+                if not self._is_memory and isinstance(self.db_path, Path):
+                    self.db_path.parent.mkdir(parents=True, exist_ok=True)
+                conn = sqlite3.connect(self.db_path, timeout=30.0)
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA foreign_keys = ON")
+                conn.execute("PRAGMA busy_timeout = 10000")
+                return conn
+            except sqlite3.OperationalError as exc:
+                last_exc = exc
+                if attempt < 3:
+                    time.sleep(0.15 * (attempt + 1))
+        assert last_exc is not None
+        raise last_exc
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
