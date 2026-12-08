@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import ssl
 import time
 from collections.abc import Sequence
 from datetime import datetime
@@ -216,18 +217,33 @@ class GeminiAnalyst:
     """Probabilistic AI news/volume analyst wrapped in strict deterministic gates."""
 
     @staticmethod
+    def _create_tls_context() -> ssl.SSLContext:
+        """Build a verified TLS context preferring certifi's CA bundle."""
+        try:
+            import certifi
+
+            cafile = certifi.where()
+            if cafile and os.path.exists(cafile):
+                return ssl.create_default_context(cafile=cafile)
+        except Exception:
+            pass
+        return ssl.create_default_context()
+
+    @staticmethod
     def _build_default_genai_client(
         api_key: str | None,
         config: AnalystConfig,
     ) -> Any:
-        """Build a google.genai.Client with optional IPv4 transport to avoid IPv6 stalls."""
+        """Build a google.genai.Client with certifi TLS and optional IPv4 transport."""
         kwargs: dict[str, Any] = {}
         if api_key:
             kwargs["api_key"] = api_key
+        tls_context = GeminiAnalyst._create_tls_context()
         if config.force_ipv4:
             read_timeout = max(config.request_timeout_ms / 1000.0, 5.0)
             http_client = httpx.Client(
-                transport=httpx.HTTPTransport(local_address="0.0.0.0"),
+                verify=tls_context,
+                transport=httpx.HTTPTransport(local_address="0.0.0.0", verify=tls_context),
                 timeout=httpx.Timeout(
                     connect=5.0,
                     read=read_timeout,
@@ -235,6 +251,9 @@ class GeminiAnalyst:
                     pool=5.0,
                 ),
             )
+            kwargs["http_options"] = types.HttpOptions(httpx_client=http_client)
+        else:
+            http_client = httpx.Client(verify=tls_context)
             kwargs["http_options"] = types.HttpOptions(httpx_client=http_client)
         return genai.Client(**kwargs)
 

@@ -281,6 +281,7 @@ class TradingBotOrchestrator:
         skip_ai_on_prefilter_fail: bool = False,
         max_stop_loss_pct: float = 0.0,
         max_ema_extension_atr: float = 0.0,
+        rsi_entry_max: float = 0.0,
         allow_fractional_shares: bool = False,
         max_capital_budget: float = 0.0,
     ) -> None:
@@ -307,6 +308,7 @@ class TradingBotOrchestrator:
         self.skip_ai_on_prefilter_fail = bool(skip_ai_on_prefilter_fail)
         self.max_stop_loss_pct = float(max_stop_loss_pct)
         self.max_ema_extension_atr = float(max_ema_extension_atr)
+        self.rsi_entry_max = float(rsi_entry_max)
         self.allow_fractional_shares = bool(allow_fractional_shares)
         self.max_capital_budget = float(max_capital_budget)
         self.stop_reentry_cooldown_hours: float = 24.0
@@ -402,12 +404,50 @@ class TradingBotOrchestrator:
                 if bid_price is None:
                     bid_price = current_price
 
+                eval_kwargs: dict[str, Any] = {
+                    "current_price": current_price,
+                    "bid_price": bid_price,
+                    "now": now_ny,
+                    "dry_run": dry_run,
+                }
+                if (
+                    type(self.screener.market_data) is MarketDataClient
+                    and not getattr(position, "partial_take_profit_done", False)
+                ):
+                    try:
+                        from src.universe.market_data import (
+                            calculate_avg_volume,
+                            calculate_ema,
+                            calculate_rsi,
+                        )
+
+                        hist = self.screener.market_data.get_historical_ohlcv(symbol, period="1y")
+                        close_col = hist["Close"] if "Close" in hist.columns else hist["close"]
+                        closes = close_col.dropna().to_numpy(dtype=float)
+                        if len(closes) >= 20:
+                            eval_kwargs["ema_20"] = calculate_ema(closes, period=20)
+                        if len(closes) >= 15:
+                            eval_kwargs["rsi_14"] = calculate_rsi(closes, period=14)
+                        if len(closes) >= 16:
+                            eval_kwargs["prev_rsi_14"] = calculate_rsi(closes[:-1], period=14)
+                        vol_col = (
+                            hist["Volume"]
+                            if "Volume" in hist.columns
+                            else (hist["volume"] if "volume" in hist.columns else None)
+                        )
+                        if vol_col is not None:
+                            vols = vol_col.dropna().to_numpy(dtype=float)
+                            if len(vols) >= 2:
+                                avg_v = calculate_avg_volume(vols, period=20, exclude_latest=True)
+                                run_v = estimate_intraday_run_rate_volume(float(vols[-1]), now=now_ny)
+                                if avg_v > 0.0:
+                                    eval_kwargs["relative_volume"] = compute_relative_volume(run_v, avg_v)
+                    except Exception as ind_exc:
+                        logger.debug("Peak indicator lookup skipped for %s: %s", symbol, ind_exc)
+
                 result = self.position_manager.evaluate_and_manage(
                     position,
-                    current_price=current_price,
-                    bid_price=bid_price,
-                    now=now_ny,
-                    dry_run=dry_run,
+                    **eval_kwargs,
                 )
                 exit_results.append(result)
 
@@ -416,6 +456,11 @@ class TradingBotOrchestrator:
                         result.order_result.limit_price
                         if result.order_result is not None
                         else bid_price
+                    )
+                    notified_qty = (
+                        result.order_result.qty
+                        if result.action == "PEAK_PARTIAL_EXIT" and result.order_result is not None
+                        else position.qty
                     )
                     if (
                         result.action in {"TRAILING_STOP_EXIT", "EMERGENCY_EXIT"}
@@ -432,7 +477,7 @@ class TradingBotOrchestrator:
                             close_fn(
                                 symbol=symbol,
                                 action=result.action,
-                                qty=position.qty,
+                                qty=notified_qty,
                                 limit_price=limit_price,
                                 reason=result.exit_reason or result.action,
                                 entry_price=position.entry_price,
@@ -442,7 +487,7 @@ class TradingBotOrchestrator:
                             close_fn(
                                 symbol=symbol,
                                 action=result.action,
-                                qty=position.qty,
+                                qty=notified_qty,
                                 limit_price=limit_price,
                                 reason=result.exit_reason or result.action,
                             )
@@ -450,7 +495,7 @@ class TradingBotOrchestrator:
                         close_fn(
                             symbol=symbol,
                             action=result.action,
-                            qty=position.qty,
+                            qty=notified_qty,
                             limit_price=limit_price,
                             reason=result.exit_reason or result.action,
                         )
@@ -620,6 +665,17 @@ class TradingBotOrchestrator:
                         ],
                         screening_result=screening,
                     )
+            if self.rsi_entry_max > 0.0:
+                if indicators.ema_20 > 0.0 and ask_price <= indicators.ema_20:
+                    prefilter_reasons.append(
+                        f"price {ask_price:.2f} <= ema_20 {indicators.ema_20:.2f} "
+                        "(below short-term EMA_20 trend; skipped LLM call)"
+                    )
+                if indicators.rsi_14 > self.rsi_entry_max:
+                    prefilter_reasons.append(
+                        f"rsi_14 {indicators.rsi_14:.2f} > {self.rsi_entry_max:.2f} "
+                        "(overbought entry; skipped LLM call)"
+                    )
             if (
                 self.max_ema_extension_atr > 0.0
                 and indicators.ema_20 > 0.0
@@ -718,6 +774,7 @@ class TradingBotOrchestrator:
             vix=indicators.vix,
             starting_equity=starting_equity * scale,
             daily_pnl=daily_pnl * scale,
+            available_capital=(available_capital * scale) if available_capital is not None else None,
             portfolio_positions=scaled_portfolio,
             correlation_matrix=correlation_matrix,
             fed_dates=fed_dates,
@@ -873,11 +930,56 @@ class TradingBotOrchestrator:
             order_result=order_result,
         )
 
+    def _compute_today_realized_pnl(self, now_ny: datetime | None = None) -> float:
+        """Compute today's realized PnL (NY date) from filled SELL orders in SQLite."""
+        if self.audit_store is None or not hasattr(self.audit_store, "get_orders"):
+            return 0.0
+        try:
+            orders = self.audit_store.get_orders(limit=200)
+        except Exception:
+            return 0.0
+        if not isinstance(orders, Sequence):
+            return 0.0
+
+        target_date = normalize_ny_datetime(now_ny).date()
+        latest_buy_price: dict[str, float] = {}
+        for rec in orders:
+            side = str(getattr(rec, "side", "") or "").upper()
+            status = str(getattr(rec, "status", "") or "").lower()
+            sym = str(getattr(rec, "symbol", "") or "").strip().upper()
+            if side == "BUY" and status == "filled" and sym and sym not in latest_buy_price:
+                buy_p = getattr(rec, "filled_price", None) or getattr(rec, "limit_price", None)
+                if isinstance(buy_p, (int, float)) and buy_p > 0.0:
+                    latest_buy_price[sym] = float(buy_p)
+
+        realized = 0.0
+        for rec in orders:
+            side = str(getattr(rec, "side", "") or "").upper()
+            status = str(getattr(rec, "status", "") or "").lower()
+            if side != "SELL" or status != "filled":
+                continue
+            ts = getattr(rec, "updated_at", None) or getattr(rec, "created_at", None)
+            if not isinstance(ts, datetime) or normalize_ny_datetime(ts).date() != target_date:
+                continue
+            qty = float(getattr(rec, "qty", 0.0) or 0.0)
+            sell_p = getattr(rec, "filled_price", None) or getattr(rec, "limit_price", None)
+            if qty <= 0.0 or not isinstance(sell_p, (int, float)) or sell_p <= 0.0:
+                continue
+            meta = getattr(rec, "metadata", None)
+            entry_p = meta.get("entry_price") if isinstance(meta, Mapping) else None
+            if not isinstance(entry_p, (int, float)) or entry_p <= 0.0:
+                sym = str(getattr(rec, "symbol", "") or "").strip().upper()
+                entry_p = latest_buy_price.get(sym)
+            if isinstance(entry_p, (int, float)) and entry_p > 0.0:
+                realized += (float(sell_p) - float(entry_p)) * qty
+        return realized
+
     def _sync_broker_account_state(
         self,
         starting_equity: float,
         daily_pnl: float,
         portfolio_positions: Sequence[PortfolioPosition],
+        now_ny: datetime | None = None,
     ) -> tuple[float, float, list[PortfolioPosition], float | None]:
         """Sync live/paper equity, daily PnL, open positions, and available cash from the broker."""
         snapshot = self.execution_client.get_account_snapshot()
@@ -919,16 +1021,25 @@ class TradingBotOrchestrator:
             budget = self.max_capital_budget
             broker_equity = resolved_equity
             open_cost = sum(pos.shares * pos.avg_price for pos in resolved_positions)
-            budget_cash = max(0.0, budget - open_cost)
+            open_mkt_val = sum(pos.effective_market_value for pos in resolved_positions)
+            is_legacy_oversized = open_cost > budget * 1.15
+            if is_legacy_oversized:
+                budget_cash = 0.0
+                if broker_equity > budget:
+                    resolved_pnl = resolved_pnl * (budget / broker_equity)
+                    resolved_equity = budget
+            else:
+                today_realized = self._compute_today_realized_pnl(now_ny=now_ny)
+                unrealized_pnl = open_mkt_val - open_cost
+                budget_cash = max(0.0, budget + today_realized - open_cost)
+                resolved_pnl = unrealized_pnl + today_realized
+                if broker_equity > budget:
+                    resolved_equity = budget
             available_cash = (
                 min(available_cash, budget_cash)
                 if available_cash is not None
                 else budget_cash
             )
-            if broker_equity > budget:
-                if open_cost > budget * 1.15 or abs(resolved_pnl) > budget * 0.25:
-                    resolved_pnl = resolved_pnl * (budget / broker_equity)
-                resolved_equity = budget
 
         return resolved_equity, resolved_pnl, resolved_positions, available_cash
 
@@ -1012,6 +1123,7 @@ class TradingBotOrchestrator:
                 starting_equity=starting_equity,
                 daily_pnl=daily_pnl,
                 portfolio_positions=active_portfolio,
+                now_ny=now_ny,
             )
             if not open_positions:
                 reconcile_fn = getattr(self.execution_client, "reconcile_managed_positions", None)
@@ -1318,6 +1430,31 @@ class TradingBotOrchestrator:
                             screening_result=res,
                         )
                         continue
+                    if (
+                        self.rsi_entry_max > 0.0
+                        and ind is not None
+                    ):
+                        rsi_ema_reasons: list[str] = []
+                        if ind.ema_20 > 0.0 and candidate_ask > 0.0 and candidate_ask <= ind.ema_20:
+                            rsi_ema_reasons.append(
+                                f"price {candidate_ask:.2f} <= ema_20 {ind.ema_20:.2f} "
+                                "(below short-term EMA_20 trend; skipped LLM call)"
+                            )
+                        if ind.rsi_14 > self.rsi_entry_max:
+                            rsi_ema_reasons.append(
+                                f"rsi_14 {ind.rsi_14:.2f} > {self.rsi_entry_max:.2f} "
+                                "(overbought entry; skipped LLM call)"
+                            )
+                        if rsi_ema_reasons:
+                            prefiltered_skip_outcomes[res.symbol] = TickerPipelineOutcome(
+                                symbol=res.symbol,
+                                stage_reached="analyst_prefilter",
+                                status="rejected_analyst_prefilter",
+                                approved=False,
+                                reasons=rsi_ema_reasons,
+                                screening_result=res,
+                            )
+                            continue
                     ind_latest = float(getattr(ind, "latest_volume", 0.0) or 0.0) if ind else 0.0
                     ind_avg = float(getattr(ind, "avg_volume_20d", 0.0) or 0.0) if ind else 0.0
                     if res.symbol in normalized_cur_vols:
@@ -1653,8 +1790,20 @@ def _run_backtest_cli(
         bt_kwargs["breakeven_trigger_pct"] = settings.breakeven_trigger_pct
     if settings.peak_activation_pct > 0.0:
         bt_kwargs["peak_activation_pct"] = settings.peak_activation_pct
+    if settings.peak_activation_atr_mult > 0.0:
+        bt_kwargs["peak_activation_atr_mult"] = settings.peak_activation_atr_mult
+    if settings.peak_pullback_pct > 0.0:
+        bt_kwargs["peak_pullback_pct"] = settings.peak_pullback_pct
+    if settings.peak_pullback_atr_mult > 0.0:
+        bt_kwargs["peak_pullback_atr_mult"] = settings.peak_pullback_atr_mult
     if settings.peak_rsi_threshold != 66.0:
         bt_kwargs["peak_rsi_threshold"] = settings.peak_rsi_threshold
+    if settings.peak_score_threshold != 70.0:
+        bt_kwargs["peak_score_threshold"] = settings.peak_score_threshold
+    if settings.partial_take_profit_pct > 0.0:
+        bt_kwargs["partial_take_profit_pct"] = settings.partial_take_profit_pct
+    if settings.runner_trailing_atr_mult > 0.0:
+        bt_kwargs["runner_trailing_atr_mult"] = settings.runner_trailing_atr_mult
     if settings.allow_fractional_shares:
         bt_kwargs["allow_fractional_shares"] = True
     if args.monthly_contribution > 0.0:
@@ -1667,15 +1816,19 @@ def _run_backtest_cli(
             or settings.max_asset_exposure_pct != 0.20
             or settings.max_sector_exposure_pct != 0.35
             or settings.kelly_fraction != 0.25
+            or settings.atr_stop_multiplier != 2.0
+            or settings.max_stop_loss_pct > 0.0
         ):
             from src.guardian import GuardianConfig
 
             resolved_guardian = RiskGuardian(
                 GuardianConfig(
                     risk_per_trade_pct=settings.risk_per_trade_pct,
+                    atr_multiplier=settings.atr_stop_multiplier,
                     max_asset_exposure_pct=settings.max_asset_exposure_pct,
                     max_sector_exposure_pct=settings.max_sector_exposure_pct,
                     kelly_fraction=settings.kelly_fraction,
+                    max_stop_loss_pct=settings.max_stop_loss_pct,
                 )
             )
         else:
@@ -1732,7 +1885,13 @@ def _build_orchestrator_from_settings(
         max_stop_loss_pct=settings.max_stop_loss_pct,
         breakeven_trigger_pct=settings.breakeven_trigger_pct,
         peak_activation_pct=settings.peak_activation_pct,
+        peak_activation_atr_mult=settings.peak_activation_atr_mult,
         peak_pullback_pct=settings.peak_pullback_pct,
+        peak_pullback_atr_mult=settings.peak_pullback_atr_mult,
+        peak_rsi_threshold=settings.peak_rsi_threshold,
+        peak_score_threshold=settings.peak_score_threshold,
+        partial_take_profit_pct=settings.partial_take_profit_pct,
+        runner_trailing_atr_mult=settings.runner_trailing_atr_mult,
         max_hold_hours=settings.max_hold_hours,
         min_target_return_pct=settings.min_target_return_pct,
     )
@@ -1759,9 +1918,11 @@ def _build_orchestrator_from_settings(
     guardian = RiskGuardian(
         GuardianConfig(
             risk_per_trade_pct=settings.risk_per_trade_pct,
+            atr_multiplier=settings.atr_stop_multiplier,
             max_asset_exposure_pct=settings.max_asset_exposure_pct,
             max_sector_exposure_pct=settings.max_sector_exposure_pct,
             kelly_fraction=settings.kelly_fraction,
+            max_stop_loss_pct=settings.max_stop_loss_pct,
         )
     )
     return TradingBotOrchestrator(
@@ -1782,6 +1943,7 @@ def _build_orchestrator_from_settings(
         skip_ai_on_prefilter_fail=True,
         max_stop_loss_pct=settings.max_stop_loss_pct,
         max_ema_extension_atr=settings.max_ema_extension_atr,
+        rsi_entry_max=settings.rsi_entry_max,
         allow_fractional_shares=settings.allow_fractional_shares,
         max_capital_budget=settings.max_capital_budget,
     )
@@ -1968,6 +2130,25 @@ def _run_eod_auto_calibration(
     )
 
 
+def _configure_tls_ca_bundle() -> str | None:
+    """Point SSL_CERT_FILE and REQUESTS_CA_BUNDLE to certifi unless explicitly disabled."""
+    import os
+
+    if os.getenv("TRADING_BOT_KEEP_ENV_CA", "").strip().lower() in {"1", "true", "yes"}:
+        return os.getenv("SSL_CERT_FILE")
+    try:
+        import certifi
+
+        cafile = certifi.where()
+        if cafile and Path(cafile).is_file():
+            os.environ["SSL_CERT_FILE"] = cafile
+            os.environ["REQUESTS_CA_BUNDLE"] = cafile
+            return cafile
+    except Exception:
+        pass
+    return os.getenv("SSL_CERT_FILE")
+
+
 def main(
     argv: Sequence[str] | None = None,
     orchestrator: TradingBotOrchestrator | None = None,
@@ -1975,6 +2156,7 @@ def main(
 ) -> int:
     """CLI entrypoint loading .env, private strategy config, and crash-safe runtime loop."""
     load_dotenv()
+    _configure_tls_ca_bundle()
     if not logging.getLogger().handlers:
         logging.basicConfig(
             level=logging.INFO,

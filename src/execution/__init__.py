@@ -14,7 +14,9 @@ from src.execution.models import (
     ManagedPosition,
 )
 from src.execution.position_manager import (
+    PeakExhaustionResult,
     PositionManager,
+    compute_peak_exhaustion_score,
     compute_trailing_stop,
     is_flash_crash_triggered,
     is_time_window_expired,
@@ -27,9 +29,11 @@ __all__ = [
     "ManagedPosition",
     "ExecutionOrderResult",
     "ExitEvaluationResult",
+    "PeakExhaustionResult",
     "calculate_limit_buy_price",
     "calculate_limit_sell_price",
     "AlpacaExecutionClient",
+    "compute_peak_exhaustion_score",
     "compute_trailing_stop",
     "is_flash_crash_triggered",
     "is_time_window_expired",

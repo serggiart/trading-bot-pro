@@ -239,7 +239,7 @@ def test_update_stop_order_calls_replace_and_respects_dry_run() -> None:
     assert client.update_stop_order("stop-1", 104.567, dry_run=True) is False
     mock_broker.replace_order_by_id.assert_not_called()
 
-    assert client.update_stop_order("stop-1", 104.567, dry_run=False) is True
+    assert client.update_stop_order("stop-1", 104.567, dry_run=False) == "brk-123"
     mock_broker.replace_order_by_id.assert_called_once()
     kwargs = mock_broker.replace_order_by_id.call_args.kwargs
     assert kwargs["order_id"] == "stop-1"
@@ -810,4 +810,232 @@ def test_reconcile_reattaches_missing_gtc_protective_stop_and_persists_hold_peak
     persisted = store.get_position_state("DIS")
     assert persisted is not None
     assert persisted.highest_price == pytest.approx(122.0)
+    store.close()
+
+
+def test_position_manager_persists_replaced_stop_uuid_and_clears_stale_id(tmp_path) -> None:
+    store = TradingAuditStore(tmp_path / "stop_uuid.db")
+    mock_broker = _make_mock_trading_client()
+    mock_broker.replace_order_by_id.return_value = SimpleNamespace(id="stop-uuid-2")
+    client = AlpacaExecutionClient(audit_store=store, trading_client=mock_broker, paper=True)
+    pm = PositionManager(execution_client=client, audit_store=store)
+
+    opened_ny = datetime(2026, 11, 18, 10, 0, tzinfo=NY_TIMEZONE)
+    pos = ManagedPosition(
+        symbol="AAPL",
+        qty=5,
+        entry_price=100.0,
+        current_stop_price=96.0,
+        atr_14=2.0,
+        opened_at=opened_ny,
+        highest_price=100.0,
+        stop_order_id="stop-uuid-1",
+    )
+    store.upsert_position_state(
+        symbol="AAPL",
+        qty=5,
+        entry_price=100.0,
+        current_stop_price=96.0,
+        atr_14=2.0,
+        opened_at=opened_ny,
+        highest_price=100.0,
+        stop_order_id="stop-uuid-1",
+    )
+
+    # First ratchet: Alpaca returns new UUID -> persisted in memory AND SQLite
+    res1 = pm.evaluate_and_manage(
+        pos,
+        current_price=105.0,
+        bid_price=104.9,
+        now=opened_ny + timedelta(minutes=20),
+        dry_run=False,
+    )
+    assert res1.action == "TRAIL_UPDATE"
+    assert pos.stop_order_id == "stop-uuid-2"
+    persisted1 = store.get_position_state("AAPL")
+    assert persisted1 is not None
+    assert persisted1.stop_order_id == "stop-uuid-2"
+
+    # Second ratchet: broker reports order already replaced -> stop_order_id cleared to NULL in SQLite
+    mock_broker.replace_order_by_id.side_effect = RuntimeError("order already replaced")
+    res2 = pm.evaluate_and_manage(
+        pos,
+        current_price=108.0,
+        bid_price=107.9,
+        now=opened_ny + timedelta(minutes=40),
+        dry_run=False,
+    )
+    assert res2.action == "TRAIL_UPDATE"
+    assert pos.stop_order_id is None
+    persisted2 = store.get_position_state("AAPL")
+    assert persisted2 is not None
+    assert persisted2.stop_order_id is None
+    store.close()
+
+
+def test_compute_peak_exhaustion_score_factors_and_cold_start_fallback() -> None:
+    from src.execution import compute_peak_exhaustion_score
+
+    # Strong peak exhaustion with all 4 factors active -> high score >= 70
+    res = compute_peak_exhaustion_score(
+        entry_price=100.0,
+        current_price=111.0,
+        peak_price=114.5,
+        atr_14=2.5,
+        peak_activation_pct=0.07,
+        peak_activation_atr_mult=2.5,
+        peak_pullback_pct=0.020,
+        peak_pullback_atr_mult=0.85,
+        peak_rsi_threshold=70.0,
+        peak_score_threshold=70.0,
+        ema_20=106.0,
+        rsi_14=71.0,
+        prev_rsi_14=75.0,
+        relative_volume=1.9,
+    )
+    assert res.triggered is True
+    assert res.score >= 85.0
+    assert res.cold_start_fallback is False
+
+    # Still making new highs (pullback < dyn_pullback_pct) -> hard gate blocks even with high RSI
+    no_pullback = compute_peak_exhaustion_score(
+        entry_price=100.0,
+        current_price=114.0,
+        peak_price=114.5,
+        atr_14=2.5,
+        peak_activation_pct=0.07,
+        peak_activation_atr_mult=2.5,
+        peak_pullback_pct=0.020,
+        peak_pullback_atr_mult=0.85,
+        peak_rsi_threshold=70.0,
+        peak_score_threshold=70.0,
+        ema_20=106.0,
+        rsi_14=78.0,
+        prev_rsi_14=79.0,
+        relative_volume=2.0,
+    )
+    assert no_pullback.triggered is False
+
+    # Cold-start fallback when ema_20 / rsi_14 unavailable requires pullback >= max(2%, 1.0*ATR/peak)
+    cold = compute_peak_exhaustion_score(
+        entry_price=100.0,
+        current_price=111.5,
+        peak_price=114.5,
+        atr_14=2.5,
+        peak_activation_pct=0.07,
+        peak_activation_atr_mult=2.5,
+        peak_pullback_pct=0.020,
+        peak_pullback_atr_mult=0.85,
+        ema_20=None,
+        rsi_14=None,
+    )
+    assert cold.cold_start_fallback is True
+    assert cold.triggered is True
+
+
+def test_position_manager_partial_50_exit_idempotency_and_micro_10_guard(tmp_path) -> None:
+    store = TradingAuditStore(tmp_path / "partial_tp.db")
+    mock_broker = _make_mock_trading_client()
+    client = AlpacaExecutionClient(
+        audit_store=store,
+        trading_client=mock_broker,
+        config=ExecutionConfig(
+            trailing_atr_multiplier=2.5,
+            peak_activation_pct=0.07,
+            peak_activation_atr_mult=2.5,
+            peak_pullback_pct=0.020,
+            peak_pullback_atr_mult=0.85,
+            peak_rsi_threshold=70.0,
+            peak_score_threshold=70.0,
+            partial_take_profit_pct=0.50,
+            runner_trailing_atr_mult=2.5,
+        ),
+        paper=True,
+    )
+    pm = PositionManager(execution_client=client, audit_store=store)
+    opened_ny = datetime(2026, 11, 18, 10, 0, tzinfo=NY_TIMEZONE)
+
+    # Fractional position (~$125) -> 50% partial exit (~$62.5 >= $10) + runner stop raised
+    pos = ManagedPosition(
+        symbol="PLTR",
+        qty=1.25,
+        entry_price=100.0,
+        current_stop_price=94.0,
+        atr_14=2.5,
+        opened_at=opened_ny,
+        highest_price=114.5,
+    )
+    store.upsert_position_state(
+        symbol="PLTR",
+        qty=1.25,
+        entry_price=100.0,
+        current_stop_price=94.0,
+        atr_14=2.5,
+        opened_at=opened_ny,
+        highest_price=114.5,
+    )
+
+    res1 = pm.evaluate_and_manage(
+        pos,
+        current_price=111.0,
+        bid_price=110.9,
+        now=opened_ny + timedelta(hours=24),
+        dry_run=False,
+        ema_20=106.0,
+        rsi_14=71.0,
+        prev_rsi_14=75.0,
+        relative_volume=1.9,
+    )
+    assert res1.action == "PEAK_PARTIAL_EXIT"
+    assert res1.should_exit is True
+    assert res1.order_result is not None
+    assert res1.order_result.qty == pytest.approx(0.625)
+    assert pos.qty == pytest.approx(0.625)
+    assert pos.partial_take_profit_done is True
+    assert pos.current_stop_price == pytest.approx(max(100.5, round(114.5 - 2.5 * 2.5, 2)))
+
+    persisted = store.get_position_state("PLTR")
+    assert persisted is not None
+    assert persisted.qty == pytest.approx(0.625)
+    assert persisted.partial_take_profit_done is True
+
+    # Idempotency: next evaluation under same peak conditions must NOT fire a 2nd partial exit
+    res2 = pm.evaluate_and_manage(
+        pos,
+        current_price=110.5,
+        bid_price=110.4,
+        now=opened_ny + timedelta(hours=25),
+        dry_run=False,
+        ema_20=106.0,
+        rsi_14=70.0,
+        prev_rsi_14=74.0,
+        relative_volume=1.9,
+    )
+    assert res2.action == "HOLD"
+    assert res2.should_exit is False
+
+    # Micro-position ($16.65 notional: 50% = $8.33 < $10) -> promotes to 100% PEAK_EXHAUSTION_EXIT
+    micro_pos = ManagedPosition(
+        symbol="SHOP",
+        qty=0.15,
+        entry_price=100.0,
+        current_stop_price=94.0,
+        atr_14=2.5,
+        opened_at=opened_ny,
+        highest_price=114.5,
+    )
+    res_micro = pm.evaluate_and_manage(
+        micro_pos,
+        current_price=111.0,
+        bid_price=110.9,
+        now=opened_ny + timedelta(hours=24),
+        dry_run=False,
+        ema_20=106.0,
+        rsi_14=71.0,
+        prev_rsi_14=75.0,
+        relative_volume=1.9,
+    )
+    assert res_micro.action == "PEAK_EXHAUSTION_EXIT"
+    assert res_micro.order_result is not None
+    assert res_micro.order_result.qty == pytest.approx(0.15)
     store.close()

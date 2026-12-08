@@ -639,8 +639,12 @@ class AlpacaExecutionClient:
         stop_order_id: str,
         new_stop_price: float,
         dry_run: bool = False,
-    ) -> bool:
-        """Replace an active stop or stop-limit order price on the broker when not in dry_run."""
+    ) -> str | bool:
+        """Replace an active stop or stop-limit order price on the broker when not in dry_run.
+
+        Returns the new broker order ID string when Alpaca returns a replaced order UUID,
+        True when replacement succeeded without a concrete ID, or False in dry_run mode.
+        """
         cleaned_order_id = stop_order_id.strip()
         if not cleaned_order_id:
             raise ValueError("stop_order_id must be a non-empty string")
@@ -649,6 +653,14 @@ class AlpacaExecutionClient:
 
         if dry_run:
             return False
+
+        def _resolve_replaced_id(replaced_order: Any) -> str | bool:
+            raw_id = getattr(replaced_order, "id", None)
+            if isinstance(raw_id, (str, uuid.UUID)):
+                cleaned = str(raw_id).strip()
+                if cleaned:
+                    return cleaned
+            return True
 
         rounded_stop = round(new_stop_price, 2)
         trading_client = self._require_trading_client()
@@ -667,18 +679,18 @@ class AlpacaExecutionClient:
                 reference_price=rounded_stop,
                 slippage_pct=self.config.exit_slippage_pct,
             )
-            trading_client.replace_order_by_id(
+            replaced = trading_client.replace_order_by_id(
                 order_id=cleaned_order_id,
                 order_data=ReplaceOrderRequest(
                     stop_price=rounded_stop,
                     limit_price=limit_price,
                 ),
             )
-            return True
+            return _resolve_replaced_id(replaced)
 
         replace_request = ReplaceOrderRequest(stop_price=rounded_stop)
         try:
-            trading_client.replace_order_by_id(
+            replaced = trading_client.replace_order_by_id(
                 order_id=cleaned_order_id,
                 order_data=replace_request,
             )
@@ -689,14 +701,14 @@ class AlpacaExecutionClient:
                 reference_price=rounded_stop,
                 slippage_pct=self.config.exit_slippage_pct,
             )
-            trading_client.replace_order_by_id(
+            replaced = trading_client.replace_order_by_id(
                 order_id=cleaned_order_id,
                 order_data=ReplaceOrderRequest(
                     stop_price=rounded_stop,
                     limit_price=limit_price,
                 ),
             )
-        return True
+        return _resolve_replaced_id(replaced)
 
     def get_account_snapshot(self) -> AccountSnapshot | None:
         """Fetch live or paper account balances and daily PnL from the broker."""
@@ -872,6 +884,7 @@ class AlpacaExecutionClient:
                     highest_price=rec.highest_price,
                     stop_order_id=rec.stop_order_id,
                     client_order_id=rec.client_order_id,
+                    partial_take_profit_done=rec.partial_take_profit_done,
                 )
                 for rec in stored_by_symbol.values()
             ]
@@ -1084,6 +1097,7 @@ class AlpacaExecutionClient:
                 else (recent_buy_order.client_order_id if recent_buy_order is not None else None)
             )
 
+            partial_done = stored.partial_take_profit_done if stored is not None else False
             if self.audit_store is not None:
                 self.audit_store.upsert_position_state(
                     symbol=symbol,
@@ -1096,6 +1110,7 @@ class AlpacaExecutionClient:
                     stop_order_id=stop_order_id,
                     client_order_id=client_order_id,
                     updated_at=now_ny,
+                    partial_take_profit_done=partial_done,
                 )
 
             reconciled.append(
@@ -1109,6 +1124,7 @@ class AlpacaExecutionClient:
                     highest_price=highest_price,
                     stop_order_id=stop_order_id,
                     client_order_id=client_order_id,
+                    partial_take_profit_done=partial_done,
                 )
             )
 

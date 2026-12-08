@@ -78,11 +78,13 @@ def calculate_atr_position_size(
     max_sector_exposure_pct: float = 0.35,
     current_sector_exposure_pct: float = 0.0,
     kelly_cap_pct: float | None = None,
+    max_stop_loss_pct: float = 0.0,
+    available_capital: float | None = None,
 ) -> PositionSizeResult:
     """Calculate deterministic position size via ATR risk budget and exposure caps.
 
     Core formula:
-        stop_distance = atr * atr_multiplier
+        stop_distance = min(atr * atr_multiplier, entry_price * max_stop_loss_pct)
         raw_shares = (capital * risk_per_trade) / stop_distance
     """
     required_numeric = (
@@ -94,12 +96,15 @@ def calculate_atr_position_size(
         max_asset_exposure_pct,
         max_sector_exposure_pct,
         current_sector_exposure_pct,
+        max_stop_loss_pct,
     )
     if not all(_is_finite(v) for v in required_numeric):
         return _zero_size_result("Invalid non-finite numeric input for position sizing")
 
     if kelly_cap_pct is not None and not _is_finite(kelly_cap_pct):
         return _zero_size_result("Invalid non-finite kelly_cap_pct")
+    if available_capital is not None and (not _is_finite(available_capital) or available_capital < 0.0):
+        return _zero_size_result("Invalid available_capital for position sizing")
 
     if capital <= 0.0:
         return _zero_size_result("Capital must be strictly positive")
@@ -117,8 +122,12 @@ def calculate_atr_position_size(
         return _zero_size_result("max_sector_exposure_pct must be strictly positive")
     if current_sector_exposure_pct < 0.0:
         return _zero_size_result("current_sector_exposure_pct cannot be negative")
+    if not (0.0 <= max_stop_loss_pct < 1.0):
+        return _zero_size_result("max_stop_loss_pct must be in [0.0, 1.0)")
 
     stop_distance = atr * atr_multiplier
+    if max_stop_loss_pct > 0.0:
+        stop_distance = min(stop_distance, entry_price * max_stop_loss_pct)
     stop_price = max(0.0, entry_price - stop_distance)
 
     if kelly_cap_pct is not None and kelly_cap_pct <= 0.0:
@@ -149,6 +158,15 @@ def calculate_atr_position_size(
     ]
     if kelly_cap_pct is not None:
         caps.append((capital * kelly_cap_pct, "kelly_cap"))
+    if available_capital is not None:
+        if available_capital <= 0.0:
+            return _zero_size_result(
+                "Available capital is exhausted (0.00)",
+                stop_distance=stop_distance,
+                stop_price=stop_price,
+                capped_by="available_capital",
+            )
+        caps.append((available_capital, "available_capital"))
 
     tightest_cap_value, tightest_cap_name = min(caps, key=lambda item: item[0])
 

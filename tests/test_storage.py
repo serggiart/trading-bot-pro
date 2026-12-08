@@ -503,3 +503,145 @@ def test_position_state_persistence_and_cleanup(store: TradingAuditStore) -> Non
     assert store.delete_position_state("AAPL") is True
     assert store.delete_position_state("AAPL") is False
     assert store.get_position_state("AAPL") is None
+
+
+def test_update_order_status_preserves_limit_price_and_migrates_legacy_db(tmp_path: Path) -> None:
+    import sqlite3
+
+    # Create a legacy DB lacking filled_price column in orders
+    db_path = tmp_path / "legacy_orders.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        """
+        CREATE TABLE orders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            client_order_id TEXT NOT NULL UNIQUE,
+            broker_order_id TEXT,
+            symbol TEXT NOT NULL,
+            side TEXT NOT NULL,
+            order_type TEXT NOT NULL,
+            qty REAL NOT NULL,
+            limit_price REAL,
+            stop_price REAL,
+            status TEXT NOT NULL,
+            metadata_json TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    store = TradingAuditStore(db_path)
+    store.log_order(
+        client_order_id="buy-aapl-mig",
+        symbol="AAPL",
+        side="BUY",
+        qty=2.5,
+        limit_price=200.20,
+        stop_price=190.00,
+        status="accepted",
+    )
+    assert store.update_order_status(
+        client_order_id="buy-aapl-mig",
+        status="filled",
+        broker_order_id="brk-mig-1",
+        filled_price=199.95,
+    ) is True
+    orders = store.get_orders(symbol="AAPL")
+    assert len(orders) == 1
+    assert orders[0].limit_price == pytest.approx(200.20)
+    assert orders[0].filled_price == pytest.approx(199.95)
+
+    # Verify clear_stop_order_id=True explicitly sets stop_order_id to NULL
+    opened = datetime(2026, 11, 20, 10, 0, tzinfo=NY_TIMEZONE)
+    store.upsert_position_state(
+        symbol="AAPL",
+        qty=2.5,
+        entry_price=199.95,
+        current_stop_price=190.0,
+        atr_14=2.5,
+        opened_at=opened,
+        stop_order_id="stop-old",
+    )
+    cleared = store.upsert_position_state(
+        symbol="AAPL",
+        qty=2.5,
+        entry_price=199.95,
+        current_stop_price=192.0,
+        atr_14=2.5,
+        opened_at=opened,
+        stop_order_id=None,
+        clear_stop_order_id=True,
+    )
+    assert cleared.stop_order_id is None
+    reloaded = store.get_position_state("AAPL")
+    assert reloaded is not None
+    assert reloaded.stop_order_id is None
+    store.close()
+
+
+def test_position_state_migrates_legacy_db_and_persists_partial_take_profit_done(
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+
+    db_path = tmp_path / "legacy_pos_state.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        """
+        CREATE TABLE position_state (
+            symbol TEXT PRIMARY KEY,
+            qty REAL NOT NULL,
+            entry_price REAL NOT NULL,
+            current_stop_price REAL NOT NULL,
+            highest_price REAL NOT NULL,
+            atr_14 REAL NOT NULL,
+            opened_at TEXT NOT NULL,
+            stop_order_id TEXT,
+            client_order_id TEXT,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    store = TradingAuditStore(db_path)
+    opened = datetime(2026, 11, 20, 10, 0, tzinfo=NY_TIMEZONE)
+    rec = store.upsert_position_state(
+        symbol="META",
+        qty=1.0,
+        entry_price=500.0,
+        current_stop_price=475.0,
+        atr_14=10.0,
+        opened_at=opened,
+    )
+    assert rec.partial_take_profit_done is False
+
+    updated = store.upsert_position_state(
+        symbol="META",
+        qty=0.5,
+        entry_price=500.0,
+        current_stop_price=502.5,
+        atr_14=10.0,
+        opened_at=opened,
+        highest_price=560.0,
+        partial_take_profit_done=True,
+    )
+    assert updated.partial_take_profit_done is True
+
+    # Subsequent upsert omitting or passing False must keep partial_take_profit_done=True monotonically
+    kept = store.upsert_position_state(
+        symbol="META",
+        qty=0.5,
+        entry_price=500.0,
+        current_stop_price=510.0,
+        atr_14=10.0,
+        opened_at=opened,
+        highest_price=570.0,
+        partial_take_profit_done=False,
+    )
+    assert kept.partial_take_profit_done is True
+    store.close()

@@ -168,6 +168,7 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         qty REAL NOT NULL,
         limit_price REAL,
         stop_price REAL,
+        filled_price REAL,
         status TEXT NOT NULL,
         metadata_json TEXT NOT NULL,
         created_at TEXT NOT NULL,
@@ -193,7 +194,8 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         opened_at TEXT NOT NULL,
         stop_order_id TEXT,
         client_order_id TEXT,
-        updated_at TEXT NOT NULL
+        updated_at TEXT NOT NULL,
+        partial_take_profit_done INTEGER NOT NULL DEFAULT 0
     )
     """,
 )
@@ -287,6 +289,20 @@ class TradingAuditStore:
         with self.transaction() as conn:
             for statement in _SCHEMA_STATEMENTS:
                 conn.execute(statement)
+            order_cols = {
+                str(row["name"])
+                for row in conn.execute("PRAGMA table_info(orders)").fetchall()
+            }
+            if "filled_price" not in order_cols:
+                conn.execute("ALTER TABLE orders ADD COLUMN filled_price REAL")
+            pos_cols = {
+                str(row["name"])
+                for row in conn.execute("PRAGMA table_info(position_state)").fetchall()
+            }
+            if "partial_take_profit_done" not in pos_cols:
+                conn.execute(
+                    "ALTER TABLE position_state ADD COLUMN partial_take_profit_done INTEGER NOT NULL DEFAULT 0"
+                )
 
     # ------------------------------------------------------------------
     # Guardian Decisions & Vetoes
@@ -804,7 +820,7 @@ class TradingAuditStore:
             sets.append("broker_order_id = ?")
             params.append(broker_order_id)
         if filled_price is not None and filled_price > 0.0:
-            sets.append("limit_price = ?")
+            sets.append("filled_price = ?")
             params.append(round(float(filled_price), 4))
         params.append(cleaned_client_id)
 
@@ -853,6 +869,7 @@ class TradingAuditStore:
                     qty,
                     limit_price,
                     stop_price,
+                    filled_price,
                     status,
                     metadata_json,
                     created_at,
@@ -884,6 +901,9 @@ class TradingAuditStore:
                 metadata=dict(json.loads(row["metadata_json"])),
                 created_at=_parse_ny_datetime(row["created_at"]),
                 updated_at=_parse_ny_datetime(row["updated_at"]),
+                filled_price=(
+                    float(row["filled_price"]) if row["filled_price"] is not None else None
+                ),
             )
             for row in rows
         ]
@@ -904,6 +924,8 @@ class TradingAuditStore:
         stop_order_id: str | None = None,
         client_order_id: str | None = None,
         updated_at: datetime | None = None,
+        clear_stop_order_id: bool = False,
+        partial_take_profit_done: bool | None = None,
     ) -> PositionStateRecord:
         """Insert or update crash-safe runtime state for an active open position."""
         normalized_symbol = _normalize_symbol(symbol)
@@ -913,10 +935,21 @@ class TradingAuditStore:
         opened_ny = _ensure_ny_datetime(opened_at)
         updated_ny = _ensure_ny_datetime(updated_at)
         peak = float(highest_price) if highest_price is not None else float(entry_price)
+        stop_update_sql = (
+            "stop_order_id = excluded.stop_order_id,"
+            if clear_stop_order_id
+            else "stop_order_id = COALESCE(excluded.stop_order_id, position_state.stop_order_id),"
+        )
+        partial_flag = 1 if partial_take_profit_done else 0
+        partial_update_sql = (
+            "partial_take_profit_done = MAX(position_state.partial_take_profit_done, excluded.partial_take_profit_done),"
+            if partial_take_profit_done is not None
+            else "partial_take_profit_done = position_state.partial_take_profit_done,"
+        )
 
         with self.transaction() as conn:
             conn.execute(
-                """
+                f"""
                 INSERT INTO position_state (
                     symbol,
                     qty,
@@ -927,8 +960,9 @@ class TradingAuditStore:
                     opened_at,
                     stop_order_id,
                     client_order_id,
-                    updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    updated_at,
+                    partial_take_profit_done
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(symbol) DO UPDATE SET
                     qty = excluded.qty,
                     entry_price = excluded.entry_price,
@@ -936,8 +970,9 @@ class TradingAuditStore:
                     highest_price = excluded.highest_price,
                     atr_14 = excluded.atr_14,
                     opened_at = excluded.opened_at,
-                    stop_order_id = COALESCE(excluded.stop_order_id, position_state.stop_order_id),
+                    {stop_update_sql}
                     client_order_id = COALESCE(excluded.client_order_id, position_state.client_order_id),
+                    {partial_update_sql}
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -948,9 +983,10 @@ class TradingAuditStore:
                     peak,
                     float(atr_14),
                     opened_ny.isoformat(),
-                    stop_order_id,
+                    None if clear_stop_order_id else stop_order_id,
                     client_order_id,
                     updated_ny.isoformat(),
+                    partial_flag,
                 ),
             )
             row = conn.execute(
@@ -1006,6 +1042,7 @@ class TradingAuditStore:
                 str(row["client_order_id"]) if row["client_order_id"] is not None else None
             ),
             updated_at=_parse_ny_datetime(row["updated_at"]),
+            partial_take_profit_done=bool(row["partial_take_profit_done"]),
         )
 
 

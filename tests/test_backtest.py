@@ -475,3 +475,79 @@ def test_engine_guardian_vetoes_high_vix_correlation_and_circuit_breaker() -> No
     report_cb = cb_engine.run({"SYMC": df_c, "SYMD": df_d}, vix_series=vix_ok)
     assert "SYMD" not in {t.symbol for t in report_cb.trades}
     assert report_cb.vetoed_entries_count >= 1
+
+
+def test_backtest_peak_partial_exit_v2_opt3_splits_trade_and_protects_runner() -> None:
+    df = _make_base_uptrend_df(n_bars=65, base_price=100.0, daily_step=0.05)
+    df["Volume"] = 1_000_000.0
+
+    # Bar 32: entry trigger (volume spike, RSI <= 70, above SMA/EMA)
+    entry_bar = 32
+    entry_close = float(df.iloc[entry_bar]["Close"])
+    df.iloc[entry_bar, df.columns.get_loc("Volume")] = 3_000_000.0
+
+    # Bars 33-37: strong surge (+18% above entry) to push RSI > 75 and EMA extension > 3xATR
+    surge_prices = [
+        entry_close * 1.04,
+        entry_close * 1.09,
+        entry_close * 1.14,
+        entry_close * 1.18,
+        entry_close * 1.21,
+    ]
+    for offset, px in enumerate(surge_prices, start=1):
+        idx = entry_bar + offset
+        df.iloc[idx, df.columns.get_loc("Open")] = px * 0.995
+        df.iloc[idx, df.columns.get_loc("High")] = px * 1.005
+        df.iloc[idx, df.columns.get_loc("Low")] = px * 0.99
+        df.iloc[idx, df.columns.get_loc("Close")] = px
+
+    # Bar 38: peak climax + 3.5% pullback from bar High -> triggers PEAK_PARTIAL_EXIT (50%)
+    pb_bar = entry_bar + 6
+    peak_high = entry_close * 1.24
+    pb_close = peak_high * 0.96
+    df.iloc[pb_bar, df.columns.get_loc("Open")] = peak_high * 0.99
+    df.iloc[pb_bar, df.columns.get_loc("High")] = peak_high
+    df.iloc[pb_bar, df.columns.get_loc("Low")] = pb_close * 0.995
+    df.iloc[pb_bar, df.columns.get_loc("Close")] = pb_close
+    df.iloc[pb_bar, df.columns.get_loc("Volume")] = 3_500_000.0
+
+    # Bar 39: drops below raised runner stop -> closes remaining 50% at TRAILING_STOP in profit
+    stop_bar = pb_bar + 1
+    df.iloc[stop_bar, df.columns.get_loc("Open")] = entry_close * 1.01
+    df.iloc[stop_bar, df.columns.get_loc("High")] = entry_close * 1.02
+    df.iloc[stop_bar, df.columns.get_loc("Low")] = entry_close * 0.98
+    df.iloc[stop_bar, df.columns.get_loc("Close")] = entry_close * 0.99
+
+    config = _setup_fast_config(
+        initial_capital=500.0,
+        atr_stop_multiplier=2.5,
+        atr_take_profit_multiplier=20.0,
+        max_hold_bars=20,
+        slippage_pct=0.0,
+        peak_activation_pct=0.07,
+        peak_activation_atr_mult=2.5,
+        peak_pullback_pct=0.020,
+        peak_pullback_atr_mult=0.85,
+        peak_rsi_threshold=70.0,
+        peak_score_threshold=70.0,
+        partial_take_profit_pct=0.50,
+        runner_trailing_atr_mult=2.5,
+        allow_fractional_shares=True,
+    )
+    guardian = RiskGuardian(
+        GuardianConfig(
+            risk_per_trade_pct=0.025,
+            atr_multiplier=2.5,
+            max_asset_exposure_pct=0.50,
+            max_sector_exposure_pct=0.80,
+            max_stop_loss_pct=0.06,
+        )
+    )
+    report = BacktestEngine(guardian=guardian, config=config).run({"AAPL": df})
+    partial_trades = [t for t in report.trades if t.exit_reason == "PEAK_PARTIAL_EXIT"]
+    runner_exits = [t for t in report.trades if t.exit_reason == "TRAILING_STOP"]
+    assert len(partial_trades) == 1
+    assert len(runner_exits) >= 1
+    assert partial_trades[0].pnl > 0.0
+    assert partial_trades[0].shares == pytest.approx(runner_exits[0].shares, rel=1e-3)
+    assert runner_exits[0].exit_price >= partial_trades[0].entry_price * 1.005

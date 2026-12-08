@@ -25,7 +25,13 @@ class BacktestConfig:
     max_ema_extension_atr: float = 0.0
     breakeven_trigger_pct: float = 0.0
     peak_activation_pct: float = 0.0
+    peak_activation_atr_mult: float = 0.0
+    peak_pullback_pct: float = 0.0
+    peak_pullback_atr_mult: float = 0.0
     peak_rsi_threshold: float = 66.0
+    peak_score_threshold: float = 70.0
+    partial_take_profit_pct: float = 0.0
+    runner_trailing_atr_mult: float = 0.0
     allow_fractional_shares: bool = False
     monthly_contribution: float = 0.0
     cache_dir: Path = Path("data/candles")
@@ -55,8 +61,20 @@ class BacktestConfig:
             raise ValueError("breakeven_trigger_pct must be in [0.0, 1.0)")
         if not 0.0 <= self.peak_activation_pct < 1.0:
             raise ValueError("peak_activation_pct must be in [0.0, 1.0)")
+        if self.peak_activation_atr_mult < 0.0:
+            raise ValueError("peak_activation_atr_mult must be non-negative")
+        if not 0.0 <= self.peak_pullback_pct < 1.0:
+            raise ValueError("peak_pullback_pct must be in [0.0, 1.0)")
+        if self.peak_pullback_atr_mult < 0.0:
+            raise ValueError("peak_pullback_atr_mult must be non-negative")
         if not 0.0 < self.peak_rsi_threshold <= 100.0:
             raise ValueError("peak_rsi_threshold must be in (0.0, 100.0]")
+        if not 0.0 <= self.peak_score_threshold <= 100.0:
+            raise ValueError("peak_score_threshold must be in [0.0, 100.0]")
+        if not 0.0 <= self.partial_take_profit_pct < 1.0:
+            raise ValueError("partial_take_profit_pct must be in [0.0, 1.0)")
+        if self.runner_trailing_atr_mult < 0.0:
+            raise ValueError("runner_trailing_atr_mult must be non-negative")
         if self.monthly_contribution < 0.0:
             raise ValueError("monthly_contribution must be non-negative")
 

@@ -17,7 +17,10 @@ from src.backtest.models import (
     BacktestReport,
     SimulatedTrade,
 )
-from src.execution.position_manager import compute_trailing_stop
+from src.execution.position_manager import (
+    compute_peak_exhaustion_score,
+    compute_trailing_stop,
+)
 from src.guardian import (
     MarketContext,
     PortfolioPosition,
@@ -230,6 +233,7 @@ class _OpenPosition:
     take_profit_price: float
     highest_price: float
     bars_held: int = 0
+    partial_take_profit_done: bool = False
 
 
 def _normalize_timestamp_index(index: pd.Index) -> pd.DatetimeIndex:
@@ -420,54 +424,162 @@ class BacktestEngine:
                         0.0, pos.take_profit_price * (1.0 - self.config.slippage_pct)
                     )
                     exit_reason = "TAKE_PROFIT"
-                elif (
-                    self.config.peak_activation_pct > 0.0
-                    and ((bar_close - pos.entry_price) / pos.entry_price)
-                    >= self.config.peak_activation_pct
-                    and (
-                        float(p.rsi_series.iloc[pos_idx - 1])
-                        if pos_idx > 0
-                        else float(p.rsi_series.iloc[pos_idx])
-                    )
-                    >= self.config.peak_rsi_threshold
-                    and (
-                        float(p.rsi_series.iloc[pos_idx])
-                        < (
-                            float(p.rsi_series.iloc[pos_idx - 1])
-                            if pos_idx > 0
-                            else float(p.rsi_series.iloc[pos_idx])
-                        )
-                        or bar_close < float(p.opens[pos_idx])
-                    )
-                ):
-                    exit_price = max(0.0, bar_close * (1.0 - self.config.slippage_pct))
-                    exit_reason = "PEAK_EXHAUSTION"
-                elif pos.bars_held >= self.config.max_hold_bars:
-                    exit_price = max(0.0, bar_close * (1.0 - self.config.slippage_pct))
-                    exit_reason = "TIME_EXIT"
                 else:
+                    partial_executed = False
                     bar_atr = calculate_atr(
                         p.highs[: pos_idx + 1],
                         p.lows[: pos_idx + 1],
                         p.closes[: pos_idx + 1],
                         period=14,
                     )
-                    new_stop = compute_trailing_stop(
-                        entry_price=pos.entry_price,
-                        current_price=bar_close,
-                        current_stop=pos.stop_price,
-                        atr_14=bar_atr,
-                        atr_multiplier=self.config.atr_stop_multiplier,
-                        highest_price=pos.highest_price,
-                    )
-                    pos.highest_price = max(pos.highest_price, bar_close)
                     if (
-                        self.config.breakeven_trigger_pct > 0.0
-                        and ((pos.highest_price - pos.entry_price) / pos.entry_price)
-                        >= self.config.breakeven_trigger_pct
+                        not pos.partial_take_profit_done
+                        and self.config.peak_activation_pct > 0.0
+                        and self.config.peak_pullback_pct > 0.0
                     ):
-                        new_stop = max(new_stop, round(pos.entry_price * 1.002, 2))
-                    pos.stop_price = new_stop
+                        ema_val = float(p.ema_series.iloc[pos_idx])
+                        rsi_val = float(p.rsi_series.iloc[pos_idx])
+                        prev_rsi_val = (
+                            float(p.rsi_series.iloc[pos_idx - 1])
+                            if pos_idx > 0
+                            else rsi_val
+                        )
+                        avg_vol_20 = calculate_avg_volume(
+                            p.volumes[: pos_idx + 1], period=20, exclude_latest=True
+                        )
+                        rel_vol = (
+                            float(p.volumes[pos_idx]) / avg_vol_20
+                            if avg_vol_20 > 0.0
+                            else None
+                        )
+                        eval_peak = max(pos.highest_price, bar_high)
+                        peak_eval = compute_peak_exhaustion_score(
+                            entry_price=pos.entry_price,
+                            current_price=bar_close,
+                            peak_price=eval_peak,
+                            atr_14=bar_atr,
+                            peak_activation_pct=self.config.peak_activation_pct,
+                            peak_activation_atr_mult=self.config.peak_activation_atr_mult,
+                            peak_pullback_pct=self.config.peak_pullback_pct,
+                            peak_pullback_atr_mult=self.config.peak_pullback_atr_mult,
+                            peak_rsi_threshold=self.config.peak_rsi_threshold,
+                            peak_score_threshold=self.config.peak_score_threshold,
+                            ema_20=ema_val if math.isfinite(ema_val) else None,
+                            rsi_14=rsi_val if math.isfinite(rsi_val) else None,
+                            prev_rsi_14=prev_rsi_val if math.isfinite(prev_rsi_val) else None,
+                            relative_volume=rel_vol,
+                        )
+                        if peak_eval.triggered:
+                            fill_price = max(0.0, bar_close * (1.0 - self.config.slippage_pct))
+                            if self.config.partial_take_profit_pct > 0.0:
+                                sell_qty = (
+                                    round(pos.shares * self.config.partial_take_profit_pct, 4)
+                                    if self.config.allow_fractional_shares
+                                    else float(math.floor(pos.shares * self.config.partial_take_profit_pct))
+                                )
+                                rem_qty = round(pos.shares - sell_qty, 4)
+                                if (
+                                    sell_qty > 0.0
+                                    and rem_qty > 0.0
+                                    and sell_qty * bar_close >= 10.0
+                                    and rem_qty * bar_close >= 10.0
+                                ):
+                                    cash += sell_qty * fill_price
+                                    partial_pnl = (fill_price - pos.entry_price) * sell_qty
+                                    partial_ret = (fill_price - pos.entry_price) / pos.entry_price
+                                    trades.append(
+                                        SimulatedTrade(
+                                            symbol=pos.symbol,
+                                            entry_date=pos.entry_date,
+                                            exit_date=date_str,
+                                            entry_price=pos.entry_price,
+                                            exit_price=fill_price,
+                                            shares=sell_qty,
+                                            stop_price=pos.stop_price,
+                                            take_profit_price=pos.take_profit_price,
+                                            pnl=partial_pnl,
+                                            return_pct=partial_ret,
+                                            exit_reason="PEAK_PARTIAL_EXIT",
+                                        )
+                                    )
+                                    pos.shares = rem_qty
+                                    pos.partial_take_profit_done = True
+                                    pos.highest_price = max(pos.highest_price, bar_close)
+                                    runner_mult = (
+                                        self.config.runner_trailing_atr_mult
+                                        if self.config.runner_trailing_atr_mult > 0.0
+                                        else self.config.atr_stop_multiplier
+                                    )
+                                    runner_stop_candidates = [
+                                        pos.stop_price,
+                                        round(pos.entry_price * 1.005, 2),
+                                    ]
+                                    if bar_atr > 0.0:
+                                        runner_stop_candidates.append(
+                                            round(pos.highest_price - runner_mult * bar_atr, 2)
+                                        )
+                                    pos.stop_price = max(runner_stop_candidates)
+                                    partial_executed = True
+                                else:
+                                    exit_price = fill_price
+                                    exit_reason = "PEAK_EXHAUSTION"
+                            else:
+                                exit_price = fill_price
+                                exit_reason = "PEAK_EXHAUSTION"
+                    elif (
+                        not pos.partial_take_profit_done
+                        and self.config.peak_activation_pct > 0.0
+                        and self.config.peak_pullback_pct == 0.0
+                        and ((bar_close - pos.entry_price) / pos.entry_price)
+                        >= self.config.peak_activation_pct
+                        and (
+                            float(p.rsi_series.iloc[pos_idx - 1])
+                            if pos_idx > 0
+                            else float(p.rsi_series.iloc[pos_idx])
+                        )
+                        >= self.config.peak_rsi_threshold
+                        and (
+                            float(p.rsi_series.iloc[pos_idx])
+                            < (
+                                float(p.rsi_series.iloc[pos_idx - 1])
+                                if pos_idx > 0
+                                else float(p.rsi_series.iloc[pos_idx])
+                            )
+                            or bar_close < float(p.opens[pos_idx])
+                        )
+                    ):
+                        exit_price = max(0.0, bar_close * (1.0 - self.config.slippage_pct))
+                        exit_reason = "PEAK_EXHAUSTION"
+
+                    if exit_price is None and not partial_executed:
+                        if pos.bars_held >= self.config.max_hold_bars:
+                            exit_price = max(0.0, bar_close * (1.0 - self.config.slippage_pct))
+                            exit_reason = "TIME_EXIT"
+                        else:
+                            trail_mult = (
+                                self.config.runner_trailing_atr_mult
+                                if (
+                                    pos.partial_take_profit_done
+                                    and self.config.runner_trailing_atr_mult > 0.0
+                                )
+                                else self.config.atr_stop_multiplier
+                            )
+                            new_stop = compute_trailing_stop(
+                                entry_price=pos.entry_price,
+                                current_price=bar_close,
+                                current_stop=pos.stop_price,
+                                atr_14=bar_atr,
+                                atr_multiplier=trail_mult,
+                                highest_price=pos.highest_price,
+                            )
+                            pos.highest_price = max(pos.highest_price, bar_close)
+                            if (
+                                self.config.breakeven_trigger_pct > 0.0
+                                and ((pos.highest_price - pos.entry_price) / pos.entry_price)
+                                >= self.config.breakeven_trigger_pct
+                            ):
+                                new_stop = max(new_stop, round(pos.entry_price * 1.002, 2))
+                            pos.stop_price = new_stop
 
                 if exit_price is not None and exit_reason is not None:
                     cash += pos.shares * exit_price

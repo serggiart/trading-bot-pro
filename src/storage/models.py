@@ -72,6 +72,7 @@ class OrderRecord:
     metadata: dict[str, Any] = field(default_factory=dict)
     created_at: datetime = field(default_factory=lambda: datetime.now(NY_TIMEZONE))
     updated_at: datetime = field(default_factory=lambda: datetime.now(NY_TIMEZONE))
+    filled_price: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,3 +89,4 @@ class PositionStateRecord:
     stop_order_id: str | None = None
     client_order_id: str | None = None
     updated_at: datetime = field(default_factory=lambda: datetime.now(NY_TIMEZONE))
+    partial_take_profit_done: bool = False

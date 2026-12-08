@@ -35,6 +35,7 @@ class GuardianConfig:
     max_asset_exposure_pct: float = 0.20
     max_sector_exposure_pct: float = 0.35
     use_kelly_cap: bool = True
+    max_stop_loss_pct: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)

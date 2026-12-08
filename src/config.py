@@ -34,8 +34,13 @@ class StrategySettings:
     max_ema_extension_atr: float = 0.0
     breakeven_trigger_pct: float = 0.0
     peak_activation_pct: float = 0.0
+    peak_activation_atr_mult: float = 0.0
     peak_pullback_pct: float = 0.0
+    peak_pullback_atr_mult: float = 0.0
     peak_rsi_threshold: float = 66.0
+    peak_score_threshold: float = 70.0
+    partial_take_profit_pct: float = 0.0
+    runner_trailing_atr_mult: float = 0.0
     risk_per_trade_pct: float = 0.01
     max_asset_exposure_pct: float = 0.20
     max_sector_exposure_pct: float = 0.35
@@ -74,10 +79,20 @@ class StrategySettings:
             raise ValueError("breakeven_trigger_pct must be in [0, 1)")
         if not 0.0 <= self.peak_activation_pct < 1.0:
             raise ValueError("peak_activation_pct must be in [0, 1)")
+        if self.peak_activation_atr_mult < 0.0:
+            raise ValueError("peak_activation_atr_mult must be non-negative")
         if not 0.0 <= self.peak_pullback_pct < 1.0:
             raise ValueError("peak_pullback_pct must be in [0, 1)")
+        if self.peak_pullback_atr_mult < 0.0:
+            raise ValueError("peak_pullback_atr_mult must be non-negative")
         if not 0.0 < self.peak_rsi_threshold <= 100.0:
             raise ValueError("peak_rsi_threshold must be in (0, 100]")
+        if not 0.0 <= self.peak_score_threshold <= 100.0:
+            raise ValueError("peak_score_threshold must be in [0, 100]")
+        if not 0.0 <= self.partial_take_profit_pct < 1.0:
+            raise ValueError("partial_take_profit_pct must be in [0, 1)")
+        if self.runner_trailing_atr_mult < 0.0:
+            raise ValueError("runner_trailing_atr_mult must be non-negative")
         if not 0.0 < self.risk_per_trade_pct <= 0.05:
             raise ValueError("risk_per_trade_pct must be in (0, 0.05]")
         if not 0.0 < self.max_asset_exposure_pct <= 1.0:
@@ -175,11 +190,26 @@ def load_strategy_settings(
         peak_activation_pct=float(
             raw_data.get("peak_activation_pct", defaults.peak_activation_pct)
         ),
+        peak_activation_atr_mult=float(
+            raw_data.get("peak_activation_atr_mult", defaults.peak_activation_atr_mult)
+        ),
         peak_pullback_pct=float(
             raw_data.get("peak_pullback_pct", defaults.peak_pullback_pct)
         ),
+        peak_pullback_atr_mult=float(
+            raw_data.get("peak_pullback_atr_mult", defaults.peak_pullback_atr_mult)
+        ),
         peak_rsi_threshold=float(
             raw_data.get("peak_rsi_threshold", defaults.peak_rsi_threshold)
+        ),
+        peak_score_threshold=float(
+            raw_data.get("peak_score_threshold", defaults.peak_score_threshold)
+        ),
+        partial_take_profit_pct=float(
+            raw_data.get("partial_take_profit_pct", defaults.partial_take_profit_pct)
+        ),
+        runner_trailing_atr_mult=float(
+            raw_data.get("runner_trailing_atr_mult", defaults.runner_trailing_atr_mult)
         ),
         risk_per_trade_pct=float(
             raw_data.get("risk_per_trade_pct", defaults.risk_per_trade_pct)

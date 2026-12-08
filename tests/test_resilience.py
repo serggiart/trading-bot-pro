@@ -760,7 +760,8 @@ def test_reconcile_pending_orders_updates_sell_to_filled_with_exact_fill_price(
 
     rec = store.get_orders(symbol="KO")[0]
     assert rec.status == "filled"
-    assert rec.limit_price == 96.57
+    assert rec.limit_price == 96.2
+    assert rec.filled_price == 96.57
     store.close()
 
 
@@ -1130,3 +1131,203 @@ def test_sqlite_store_retries_transient_unable_to_open_error(
     conn.close()
     assert calls["count"] == 3
     store.close()
+
+
+def test_email_ssl_context_uses_certifi_bundle(monkeypatch: pytest.MonkeyPatch) -> None:
+    import ssl
+    from src.notifications.email_notifier import _create_smtp_ssl_context
+
+    captured: dict[str, str | None] = {}
+    real_create = ssl.create_default_context
+
+    def _spy_create(*args, **kwargs):
+        captured["cafile"] = kwargs.get("cafile")
+        return real_create(*args, **kwargs)
+
+    monkeypatch.setattr("src.notifications.email_notifier.ssl.create_default_context", _spy_create)
+    ctx = _create_smtp_ssl_context()
+    assert isinstance(ctx, ssl.SSLContext)
+    assert captured["cafile"] is not None
+    assert captured["cafile"].endswith(".pem")
+
+
+def test_configure_tls_ca_bundle_sets_certifi_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+    from main import _configure_tls_ca_bundle
+    from src.analyst.client import GeminiAnalyst
+
+    monkeypatch.setenv("SSL_CERT_FILE", "/tmp/fake_proxy_cert.pem")
+    monkeypatch.delenv("TRADING_BOT_KEEP_ENV_CA", raising=False)
+
+    cafile = _configure_tls_ca_bundle()
+    assert cafile is not None
+    assert cafile.endswith(".pem")
+    assert os.environ["SSL_CERT_FILE"] == cafile
+    assert os.environ["REQUESTS_CA_BUNDLE"] == cafile
+
+    tls_ctx = GeminiAnalyst._create_tls_context()
+    assert tls_ctx is not None
+
+
+def test_live_prefilter_blocks_overbought_rsi_and_below_ema20_before_llm(tmp_path: Path) -> None:
+    from src.analyst import AnalystConfig
+    from src.universe import (
+        FundamentalData,
+        MarketQuote,
+        PriceValidationResult,
+        TechnicalIndicators,
+        UniverseScreeningResult,
+    )
+
+    store = TradingAuditStore(tmp_path / "rsi_ema.db")
+    now_ny = datetime(2026, 11, 18, 10, 30, tzinfo=NY_TIMEZONE)
+    mock_analyst = MagicMock()
+    mock_analyst.config = AnalystConfig(min_relative_volume=1.0, min_independent_sources=1)
+    mock_news = MagicMock()
+    mock_news.fetch_news.return_value = []
+
+    bot = TradingBotOrchestrator(
+        screener=MagicMock(),
+        news_aggregator=mock_news,
+        analyst=mock_analyst,
+        execution_client=MagicMock(),
+        audit_store=store,
+        notifier=MagicMock(),
+        skip_ai_on_prefilter_fail=True,
+        rsi_entry_max=55.0,
+    )
+
+    def _make_screen(sym: str, price: float, ema_20: float, rsi_14: float) -> UniverseScreeningResult:
+        return UniverseScreeningResult(
+            symbol=sym,
+            passed=True,
+            quote=MarketQuote(symbol=sym, price=price, bid_price=price - 0.05, ask_price=price, spread_pct=0.0005, volume=2_000_000.0),
+            validation=PriceValidationResult(symbol=sym, alpaca_price=price, yfinance_price=price, z_score=0.0, pct_diff=0.0, is_valid=True),
+            indicators=TechnicalIndicators(
+                symbol=sym,
+                current_price=price,
+                sma_200=price * 0.9,
+                atr_14=2.0,
+                above_sma_200=True,
+                vix=16.0,
+                latest_volume=2_000_000.0,
+                avg_volume_20d=1_000_000.0,
+                ema_20=ema_20,
+                rsi_14=rsi_14,
+            ),
+            fundamentals=FundamentalData(symbol=sym, free_cash_flow=1e9, debt_to_equity=0.5, earnings_dates=[]),
+        )
+
+    bot.screener.screen_symbol.side_effect = lambda sym, **kw: (
+        _make_screen("AAPL", 100.0, ema_20=98.0, rsi_14=68.0)
+        if sym == "AAPL"
+        else _make_screen("MSFT", 95.0, ema_20=99.0, rsi_14=45.0)
+    )
+    report = bot.run_cycle(symbols=["AAPL", "MSFT"], now=now_ny, dry_run=True)
+    by_sym = {o.symbol: o for o in report.ticker_outcomes}
+    assert by_sym["AAPL"].status == "rejected_analyst_prefilter"
+    assert any("rsi_14" in r for r in by_sym["AAPL"].reasons)
+    assert by_sym["MSFT"].status == "rejected_analyst_prefilter"
+    assert any("ema_20" in r for r in by_sym["MSFT"].reasons)
+    mock_analyst.evaluate.assert_not_called()
+    store.close()
+
+
+def test_max_capital_budget_does_not_bypass_circuit_breaker_on_large_sandbox_loss(tmp_path: Path) -> None:
+    store = TradingAuditStore(tmp_path / "sandbox_cb.db")
+    now_ny = datetime(2026, 11, 24, 14, 0, tzinfo=NY_TIMEZONE)
+    mock_exec = MagicMock()
+    bot = TradingBotOrchestrator(
+        execution_client=mock_exec,
+        audit_store=store,
+        allow_fractional_shares=True,
+        max_capital_budget=500.0,
+    )
+
+    # $400 position drops to $270 (-$130 = -26% of $500 budget) inside a $100k paper account
+    mock_exec.get_account_snapshot.return_value = SimpleNamespace(
+        last_equity=100_000.0,
+        equity=99_870.0,
+        daily_pnl=-130.0,
+        cash=99_600.0,
+    )
+    mock_exec.get_open_positions.return_value = [
+        SimpleNamespace(symbol="PLTR", sector="Technology", market_value=270.0, shares=4.0, avg_price=100.0)
+    ]
+    eq, pnl, _, cash = bot._sync_broker_account_state(100_000.0, 0.0, (), now_ny=now_ny)
+    assert eq == pytest.approx(500.0)
+    assert pnl == pytest.approx(-130.0)
+    assert cash == pytest.approx(100.0)
+
+    # Realized profit today (+$25) compounds available budget_cash ($500 + $25 - $400 = $125)
+    store.log_order(
+        client_order_id="sell-v-win",
+        symbol="V",
+        side="SELL",
+        qty=0.5,
+        limit_price=300.0,
+        status="filled",
+        metadata={"entry_price": 250.0},
+        created_at=now_ny,
+    )
+    eq2, pnl2, _, cash2 = bot._sync_broker_account_state(100_000.0, 0.0, (), now_ny=now_ny)
+    assert eq2 == pytest.approx(500.0)
+    assert pnl2 == pytest.approx(-105.0)
+    assert cash2 == pytest.approx(125.0)
+    store.close()
+
+
+def test_build_orchestrator_wires_atr_multiplier_and_rsi_entry_max(tmp_path: Path) -> None:
+    from main import _build_orchestrator_from_settings
+    from src.config import StrategySettings
+
+    settings = StrategySettings(
+        atr_stop_multiplier=2.5,
+        max_stop_loss_pct=0.06,
+        rsi_entry_max=55.0,
+        risk_per_trade_pct=0.015,
+        max_asset_exposure_pct=0.25,
+        max_sector_exposure_pct=0.40,
+    )
+    bot = _build_orchestrator_from_settings(
+        db_path=tmp_path / "wired.db",
+        settings=settings,
+        max_candidates=5,
+    )
+    assert bot.guardian.config.atr_multiplier == pytest.approx(2.5)
+    assert bot.guardian.config.max_stop_loss_pct == pytest.approx(0.06)
+    assert bot.rsi_entry_max == pytest.approx(55.0)
+    bot.audit_store.close()
+
+
+def test_email_notifier_labels_fractional_positions_as_soft_stop_local() -> None:
+    from src.notifications.email_notifier import EmailNotifier
+
+    sent: list[tuple[str, str, str | None]] = []
+    notifier = EmailNotifier(
+        smtp_user="bot@example.com",
+        smtp_app_password="secret",
+        recipient_email="user@example.com",
+    )
+    notifier.send_email = lambda subject, plain_body, html_body=None: (  # type: ignore[method-assign]
+        sent.append((subject, plain_body, html_body)) or True
+    )
+
+    assert notifier.notify_trade_executed(
+        symbol="AAPL",
+        side="BUY",
+        qty=0.525,
+        limit_price=200.0,
+        stop_price=190.0,
+    ) is True
+    assert "SOFT-STOP LOCAL" in sent[0][1]
+    assert sent[0][2] is not None and "SOFT-STOP LOCAL" in sent[0][2]
+    assert "Stop-Loss GTC automático" not in sent[0][2]
+
+    assert notifier.notify_daily_summary(
+        equity=505.0,
+        daily_pnl=5.0,
+        cash=250.0,
+        open_positions=[SimpleNamespace(symbol="AAPL", shares=0.525)],
+    ) is True
+    assert sent[1][2] is not None and "SOFT-STOP LOCAL" in sent[1][2]

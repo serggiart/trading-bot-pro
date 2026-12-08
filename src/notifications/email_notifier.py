@@ -21,6 +21,19 @@ logger = logging.getLogger(__name__)
 NY_TIMEZONE = ZoneInfo("America/New_York")
 
 
+def _create_smtp_ssl_context() -> ssl.SSLContext:
+    """Build a verified TLS context preferring certifi's CA bundle on macOS/proxy envs."""
+    try:
+        import certifi
+
+        cafile = certifi.where()
+        if cafile and os.path.exists(cafile):
+            return ssl.create_default_context(cafile=cafile)
+    except Exception:
+        pass
+    return ssl.create_default_context()
+
+
 def _build_html_card(
     badge_bg: str,
     badge_text: str,
@@ -130,7 +143,7 @@ class EmailNotifier:
             with factory(self.smtp_host, self.smtp_port, timeout=self.timeout) as server:
                 if self._smtp_factory is None:
                     server.ehlo()
-                    server.starttls(context=ssl.create_default_context())
+                    server.starttls(context=_create_smtp_ssl_context())
                     server.ehlo()
                 server.login(self.smtp_user, self.smtp_app_password)
                 server.sendmail(self.smtp_user, [self.recipient_email], msg.as_string())
@@ -170,19 +183,38 @@ class EmailNotifier:
         """Send a 'Good News' card when a new Limit buy passes all 5 funnel stages."""
         sym = symbol.strip().upper()
         mode_tag = " [SIMULACIÓN DRY-RUN]" if dry_run else ""
+        is_fractional = abs(float(qty) - round(float(qty))) > 1e-6
         total_invested = float(qty) * float(limit_price)
         risk_str = (
             f"${stop_price:,.2f} (riesgo máx. ${(limit_price - stop_price) * float(qty):,.2f})"
             if stop_price is not None and stop_price < limit_price
             else (f"${stop_price:,.2f}" if stop_price is not None else "N/A")
         )
+        if is_fractional:
+            order_type_label = f"{side.strip().upper()} LIMIT (DAY · FRACCIONAL){mode_tag}"
+            stop_label = "Stop-Loss (SOFT-STOP LOCAL)"
+            stop_value = f"{risk_str} · monitoreo local (sin GTC en bróker)"
+            footer_note = (
+                "Es una señal positiva: el bot ejecutó una compra fraccional (DAY) con monitoreo "
+                "SOFT-STOP LOCAL (Alpaca no admite órdenes Stop-Limit GTC en acciones fraccionales)."
+            )
+            plain_stop = f"SOFT-STOP LOCAL: {risk_str}"
+        else:
+            order_type_label = f"{side.strip().upper()} LIMIT (GTC){mode_tag}"
+            stop_label = "Stop-Loss Protector (GTC)"
+            stop_value = risk_str
+            footer_note = (
+                "Es una señal positiva: el bot encontró una oportunidad con respaldo institucional "
+                "y ya colocó su escudo Stop-Loss GTC automático."
+            )
+            plain_stop = f"Stop-Loss GTC: {risk_str}"
         rows = [
             ("Acción (Ticker)", sym),
-            ("Tipo de Orden", f"{side.strip().upper()} LIMIT (GTC){mode_tag}"),
+            ("Tipo de Orden", order_type_label),
             ("Cantidad", f"{qty} acciones"),
             ("Precio Límite", f"${limit_price:,.2f} USD"),
             ("Inversión Total", f"${total_invested:,.2f} USD"),
-            ("Stop-Loss Protector (GTC)", risk_str),
+            (stop_label, stop_value),
         ]
         html_body = _build_html_card(
             badge_bg="#16a34a",
@@ -190,13 +222,13 @@ class EmailNotifier:
             headline=f"Compra de {sym} Ejecutada (${total_invested:,.2f})",
             subtitle=f"{sym} superó las 5 etapas: Liquidez, Tendencia Alcista, Analista IA y Guardián de Riesgo.",
             rows=rows,
-            footer_note="Es una señal positiva: el bot encontró una oportunidad con respaldo institucional y ya colocó su escudo Stop-Loss GTC automático.",
+            footer_note=footer_note,
         )
         plain = (
             f"BUENA NOTICIA - NUEVA INVERSION APROBADA{mode_tag}\n"
             f"Accion: {sym} | {side.upper()} {qty} acc. @ ${limit_price:,.2f} "
             f"(Total: ${total_invested:,.2f})\n"
-            f"Stop-Loss GTC: {risk_str}"
+            f"{plain_stop}"
         )
         return self.send_email(
             subject=f"🟢 [Buena Noticia] Compra aprobada en {sym} (${total_invested:,.2f}){mode_tag}",
@@ -227,6 +259,7 @@ class EmailNotifier:
 
         is_win = (pnl_dollars is not None and pnl_dollars > 0.0) or act in {
             "TAKE_PROFIT_EXIT",
+            "PEAK_PARTIAL_EXIT",
             "PEAK_EXHAUSTION_EXIT",
         }
         is_emergency = act == "EMERGENCY_EXIT"
@@ -387,10 +420,17 @@ class EmailNotifier:
         subtitle = (
             "Resumen ejecutivo de tu cuenta al cierre de la sesión de Nueva York."
         )
+        has_fractional = False
         pos_labels: list[str] = []
         for pos in open_positions:
             sym = str(getattr(pos, "symbol", "") or "").strip().upper()
             shares = getattr(pos, "shares", getattr(pos, "qty", 0))
+            try:
+                f_shares = float(shares or 0.0)
+                if abs(f_shares - round(f_shares)) > 1e-6:
+                    has_fractional = True
+            except (TypeError, ValueError):
+                pass
             if sym:
                 pos_labels.append(f"{sym} ({shares})")
         positions_str = ", ".join(pos_labels) if pos_labels else "0 (100% en efectivo)"
@@ -404,7 +444,11 @@ class EmailNotifier:
         rows.append(("Posiciones Abiertas ({})".format(len(pos_labels)), positions_str))
 
         footer = (
-            "Todas las posiciones abiertas quedan resguardadas durante la noche con órdenes Stop-Limit GTC activas en el bróker."
+            "Las posiciones fraccionales operan bajo monitoreo SOFT-STOP LOCAL "
+            "(Alpaca no permite órdenes Stop-Limit GTC en acciones fraccionales); "
+            "las posiciones enteras mantienen protección Stop-Limit GTC en el bróker."
+            if has_fractional
+            else "Todas las posiciones abiertas quedan resguardadas durante la noche con órdenes Stop-Limit GTC activas en el bróker."
         )
         html_body = _build_html_card(
             badge_bg=badge_bg,

@@ -10,8 +10,10 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "alpaca-py",
+    "certifi",
     "finnhub-python",
     "google-genai",
+    "httpx",
     "numpy",
     "pandas",
     "pyarrow",

@@ -32,7 +32,13 @@ class ExecutionConfig:
     max_stop_loss_pct: float = 0.0
     breakeven_trigger_pct: float = 0.0
     peak_activation_pct: float = 0.0
+    peak_activation_atr_mult: float = 0.0
     peak_pullback_pct: float = 0.0
+    peak_pullback_atr_mult: float = 0.0
+    peak_rsi_threshold: float = 70.0
+    peak_score_threshold: float = 70.0
+    partial_take_profit_pct: float = 0.0
+    runner_trailing_atr_mult: float = 0.0
     max_hold_hours: float = 72.0
     min_target_return_pct: float = 0.01
     flash_crash_window_minutes: float = 5.0
@@ -62,8 +68,20 @@ class ExecutionConfig:
             raise ValueError("breakeven_trigger_pct must be in [0, 1.0)")
         if not 0.0 <= self.peak_activation_pct < 1.0:
             raise ValueError("peak_activation_pct must be in [0, 1.0)")
+        if self.peak_activation_atr_mult < 0.0:
+            raise ValueError("peak_activation_atr_mult must be non-negative")
         if not 0.0 <= self.peak_pullback_pct < 1.0:
             raise ValueError("peak_pullback_pct must be in [0, 1.0)")
+        if self.peak_pullback_atr_mult < 0.0:
+            raise ValueError("peak_pullback_atr_mult must be non-negative")
+        if not 0.0 < self.peak_rsi_threshold <= 100.0:
+            raise ValueError("peak_rsi_threshold must be in (0, 100]")
+        if not 0.0 <= self.peak_score_threshold <= 100.0:
+            raise ValueError("peak_score_threshold must be in [0, 100]")
+        if not 0.0 <= self.partial_take_profit_pct < 1.0:
+            raise ValueError("partial_take_profit_pct must be in [0, 1.0)")
+        if self.runner_trailing_atr_mult < 0.0:
+            raise ValueError("runner_trailing_atr_mult must be non-negative")
 
 
 @dataclass(slots=True)
@@ -79,6 +97,7 @@ class ManagedPosition:
     highest_price: float | None = None
     stop_order_id: str | None = None
     client_order_id: str | None = None
+    partial_take_profit_done: bool = False
 
     def __post_init__(self) -> None:
         self.symbol = self.symbol.strip().upper()
@@ -126,6 +145,7 @@ ExitAction = Literal[
     "TRAIL_UPDATE",
     "TIME_EXIT",
     "TAKE_PROFIT_EXIT",
+    "PEAK_PARTIAL_EXIT",
     "PEAK_EXHAUSTION_EXIT",
     "TRAILING_STOP_EXIT",
     "EMERGENCY_EXIT",

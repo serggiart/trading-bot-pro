@@ -76,11 +76,9 @@ class RiskGuardian:
                 position_size=None,
             )
 
-        capital = (
-            context.available_capital
-            if context.available_capital is not None
-            else (context.starting_equity + context.daily_pnl)
-        )
+        capital = context.starting_equity + context.daily_pnl
+        if capital <= 0.0 and context.available_capital is not None:
+            capital = context.available_capital
 
         candidate_sector = candidate.sector.strip().lower()
         current_sector_value = 0.0
@@ -117,6 +115,8 @@ class RiskGuardian:
             max_sector_exposure_pct=self.config.max_sector_exposure_pct,
             current_sector_exposure_pct=current_sector_exposure_pct,
             kelly_cap_pct=kelly_cap_pct,
+            max_stop_loss_pct=self.config.max_stop_loss_pct,
+            available_capital=context.available_capital,
         )
 
         if position_size.shares <= 0:

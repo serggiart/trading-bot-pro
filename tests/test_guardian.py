@@ -436,3 +436,96 @@ def test_risk_guardian_vetoes_when_kelly_expectancy_is_negative() -> None:
     assert decision.position_size is not None
     assert decision.position_size.capped_by == "kelly_cap"
     assert len(decision.veto_reasons) == 1
+
+
+def test_atr_sizing_respects_max_stop_loss_pct_and_edge_cases() -> None:
+    # ATR stop distance = 4.0 * 2.5 = 10.0, capped by 6% of $100 = 6.0
+    res = calculate_atr_position_size(
+        capital=10_000.0,
+        risk_per_trade=0.015,
+        entry_price=100.0,
+        atr=4.0,
+        atr_multiplier=2.5,
+        max_asset_exposure_pct=0.50,
+        max_sector_exposure_pct=0.50,
+        max_stop_loss_pct=0.06,
+    )
+    assert res.stop_distance == pytest.approx(6.0)
+    assert res.stop_price == pytest.approx(94.0)
+    # Risk budget = $150 / $6 = 25 shares ($2,500 <= $5,000 cap)
+    assert res.shares == 25
+
+    # When ATR stop distance < max_stop_loss_pct, ATR stop dominates
+    res_atr = calculate_atr_position_size(
+        capital=10_000.0,
+        risk_per_trade=0.015,
+        entry_price=100.0,
+        atr=1.5,
+        atr_multiplier=2.5,
+        max_asset_exposure_pct=0.50,
+        max_sector_exposure_pct=0.50,
+        max_stop_loss_pct=0.06,
+    )
+    assert res_atr.stop_distance == pytest.approx(3.75)
+    assert res_atr.stop_price == pytest.approx(96.25)
+
+    # Invalid max_stop_loss_pct boundaries return 0 shares
+    for bad_pct in (-0.01, 1.0, 1.5, float("nan")):
+        bad = calculate_atr_position_size(
+            capital=10_000.0,
+            risk_per_trade=0.015,
+            entry_price=100.0,
+            atr=2.0,
+            max_stop_loss_pct=bad_pct,
+        )
+        assert bad.shares == 0
+
+
+def test_guardian_available_capital_caps_spend_without_distorting_sector_exposure() -> None:
+    guardian = RiskGuardian(
+        GuardianConfig(
+            risk_per_trade_pct=0.02,
+            atr_multiplier=2.5,
+            max_asset_exposure_pct=0.25,
+            max_sector_exposure_pct=0.40,
+            max_stop_loss_pct=0.06,
+        )
+    )
+    # Total equity = $10,000; $2,000 in Tech (20% of equity); remaining cash = $800
+    context = MarketContext(
+        now=datetime(2026, 11, 18, 10, 30, tzinfo=NY_TZ),
+        vix=18.0,
+        starting_equity=10_000.0,
+        daily_pnl=0.0,
+        available_capital=800.0,
+        portfolio_positions=[
+            PortfolioPosition(symbol="MSFT", sector="Technology", market_value=2_000.0, shares=5, avg_price=400.0)
+        ],
+    )
+    candidate = TradeCandidate(
+        symbol="AAPL",
+        sector="Technology",
+        entry_price=100.0,
+        atr=2.0,
+    )
+    decision = guardian.evaluate(candidate, context)
+    assert decision.approved is True
+    assert decision.position_size is not None
+    assert decision.position_size.stop_distance == pytest.approx(5.0)
+    # Available capital ($800) caps at 8 shares instead of 20% remaining sector ($2,000 -> 20 shares)
+    assert decision.recommended_shares == 8
+    assert decision.position_size.capped_by == "available_capital"
+
+    # Zero available_capital returns vetoed 0 shares
+    zero_ctx = MarketContext(
+        now=datetime(2026, 11, 18, 10, 30, tzinfo=NY_TZ),
+        vix=18.0,
+        starting_equity=10_000.0,
+        daily_pnl=0.0,
+        available_capital=0.0,
+    )
+    zero_dec = guardian.evaluate(candidate, zero_ctx)
+    assert zero_dec.approved is False
+    assert zero_dec.recommended_shares == 0
+    assert zero_dec.position_size is not None
+    assert zero_dec.position_size.capped_by == "available_capital"
