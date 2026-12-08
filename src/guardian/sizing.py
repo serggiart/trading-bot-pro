@@ -80,6 +80,7 @@ def calculate_atr_position_size(
     kelly_cap_pct: float | None = None,
     max_stop_loss_pct: float = 0.0,
     available_capital: float | None = None,
+    custom_stop_distance: float | None = None,
 ) -> PositionSizeResult:
     """Calculate deterministic position size via ATR risk budget and exposure caps.
 
@@ -105,6 +106,8 @@ def calculate_atr_position_size(
         return _zero_size_result("Invalid non-finite kelly_cap_pct")
     if available_capital is not None and (not _is_finite(available_capital) or available_capital < 0.0):
         return _zero_size_result("Invalid available_capital for position sizing")
+    if custom_stop_distance is not None and (not _is_finite(custom_stop_distance) or custom_stop_distance <= 0.0):
+        return _zero_size_result("Invalid custom_stop_distance for position sizing")
 
     if capital <= 0.0:
         return _zero_size_result("Capital must be strictly positive")
@@ -125,7 +128,7 @@ def calculate_atr_position_size(
     if not (0.0 <= max_stop_loss_pct < 1.0):
         return _zero_size_result("max_stop_loss_pct must be in [0.0, 1.0)")
 
-    stop_distance = atr * atr_multiplier
+    stop_distance = custom_stop_distance if custom_stop_distance is not None else (atr * atr_multiplier)
     if max_stop_loss_pct > 0.0:
         stop_distance = min(stop_distance, entry_price * max_stop_loss_pct)
     stop_price = max(0.0, entry_price - stop_distance)

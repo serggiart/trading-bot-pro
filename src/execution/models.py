@@ -149,6 +149,7 @@ ExitAction = Literal[
     "PEAK_EXHAUSTION_EXIT",
     "TRAILING_STOP_EXIT",
     "EMERGENCY_EXIT",
+    "DEFENSIVE_SHOCK_EXIT",
 ]
 
 

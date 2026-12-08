@@ -34,7 +34,9 @@ from src.guardian import (
     MarketContext,
     PortfolioPosition,
     RiskGuardian,
+    ShockContext,
     TradeCandidate,
+    check_defensive_shock_exit,
     check_economic_calendar,
 )
 from src.notifications import CompositeNotifier, EmailNotifier, TelegramNotifier
@@ -284,6 +286,7 @@ class TradingBotOrchestrator:
         rsi_entry_max: float = 0.0,
         allow_fractional_shares: bool = False,
         max_capital_budget: float = 0.0,
+        enable_social_anomaly_sleeve: bool = False,
     ) -> None:
         self.audit_store = audit_store or TradingAuditStore()
         self.guardian = guardian or RiskGuardian()
@@ -311,6 +314,7 @@ class TradingBotOrchestrator:
         self.rsi_entry_max = float(rsi_entry_max)
         self.allow_fractional_shares = bool(allow_fractional_shares)
         self.max_capital_budget = float(max_capital_budget)
+        self.enable_social_anomaly_sleeve = bool(enable_social_anomaly_sleeve)
         self.stop_reentry_cooldown_hours: float = 24.0
         self._stop_loss_cooldowns: dict[str, datetime] = {}
         self.ai_cache_ttl_minutes: float = 60.0
@@ -404,6 +408,8 @@ class TradingBotOrchestrator:
                 if bid_price is None:
                     bid_price = current_price
 
+                intraday_drop_pct = 0.0
+                intraday_rvol = 0.0
                 eval_kwargs: dict[str, Any] = {
                     "current_price": current_price,
                     "bid_price": bid_price,
@@ -412,7 +418,10 @@ class TradingBotOrchestrator:
                 }
                 if (
                     type(self.screener.market_data) is MarketDataClient
-                    and not getattr(position, "partial_take_profit_done", False)
+                    and (
+                        not getattr(position, "partial_take_profit_done", False)
+                        or self.enable_social_anomaly_sleeve
+                    )
                 ):
                     try:
                         from src.universe.market_data import (
@@ -424,6 +433,8 @@ class TradingBotOrchestrator:
                         hist = self.screener.market_data.get_historical_ohlcv(symbol, period="1y")
                         close_col = hist["Close"] if "Close" in hist.columns else hist["close"]
                         closes = close_col.dropna().to_numpy(dtype=float)
+                        if len(closes) >= 2 and closes[-2] > 0.0:
+                            intraday_drop_pct = (current_price - float(closes[-2])) / float(closes[-2])
                         if len(closes) >= 20:
                             eval_kwargs["ema_20"] = calculate_ema(closes, period=20)
                         if len(closes) >= 15:
@@ -441,14 +452,32 @@ class TradingBotOrchestrator:
                                 avg_v = calculate_avg_volume(vols, period=20, exclude_latest=True)
                                 run_v = estimate_intraday_run_rate_volume(float(vols[-1]), now=now_ny)
                                 if avg_v > 0.0:
-                                    eval_kwargs["relative_volume"] = compute_relative_volume(run_v, avg_v)
+                                    intraday_rvol = compute_relative_volume(run_v, avg_v)
+                                    eval_kwargs["relative_volume"] = intraday_rvol
                     except Exception as ind_exc:
                         logger.debug("Peak indicator lookup skipped for %s: %s", symbol, ind_exc)
+                elif self.enable_social_anomaly_sleeve and position.entry_price > 0.0:
+                    intraday_drop_pct = (current_price - position.entry_price) / position.entry_price
 
-                result = self.position_manager.evaluate_and_manage(
-                    position,
-                    **eval_kwargs,
-                )
+                defensive_result: ExitEvaluationResult | None = None
+                if self.enable_social_anomaly_sleeve:
+                    defensive_result = self._evaluate_defensive_shock_for_position(
+                        position=position,
+                        current_price=current_price,
+                        bid_price=bid_price,
+                        now_ny=now_ny,
+                        dry_run=dry_run,
+                        intraday_drop_pct=intraday_drop_pct,
+                        intraday_rvol=intraday_rvol,
+                    )
+
+                if defensive_result is not None:
+                    result = defensive_result
+                else:
+                    result = self.position_manager.evaluate_and_manage(
+                        position,
+                        **eval_kwargs,
+                    )
                 exit_results.append(result)
 
                 if result.should_exit:
@@ -459,13 +488,16 @@ class TradingBotOrchestrator:
                     )
                     notified_qty = (
                         result.order_result.qty
-                        if result.action == "PEAK_PARTIAL_EXIT" and result.order_result is not None
+                        if result.action in {"PEAK_PARTIAL_EXIT", "DEFENSIVE_SHOCK_EXIT"}
+                        and result.order_result is not None
                         else position.qty
                     )
                     if (
-                        result.action in {"TRAILING_STOP_EXIT", "EMERGENCY_EXIT"}
-                        and limit_price is not None
-                        and limit_price <= position.entry_price
+                        result.action in {"TRAILING_STOP_EXIT", "EMERGENCY_EXIT", "DEFENSIVE_SHOCK_EXIT"}
+                        and (
+                            result.action == "DEFENSIVE_SHOCK_EXIT"
+                            or (limit_price is not None and limit_price <= position.entry_price)
+                        )
                     ):
                         self._stop_loss_cooldowns[symbol] = now_ny + timedelta(
                             hours=self.stop_reentry_cooldown_hours
@@ -507,6 +539,468 @@ class TradingBotOrchestrator:
                     )
 
         return exit_results
+
+    def _evaluate_defensive_shock_for_position(
+        self,
+        *,
+        position: ManagedPosition,
+        current_price: float,
+        bid_price: float,
+        now_ny: datetime,
+        dry_run: bool,
+        intraday_drop_pct: float,
+        intraday_rvol: float,
+    ) -> ExitEvaluationResult | None:
+        """Evaluate defensive shock triggers (A, B, C) for an open position without wasting LLM quota."""
+        from src.execution import ExitEvaluationResult
+
+        symbol = position.symbol.strip().upper()
+        sec_events: list[Any] = []
+        fetch_sec = getattr(self.news_aggregator, "fetch_sec_8k_events", None)
+        if callable(fetch_sec):
+            try:
+                sec_events = list(fetch_sec(symbol, as_of=now_ny) or [])
+            except Exception as exc:
+                logger.debug("Defensive SEC 8-K check skipped for %s: %s", symbol, exc)
+
+        sec_red_flag = any(bool(getattr(ev, "is_structural_red_flag", False)) for ev in sec_events)
+        drop_threshold = max(
+            0.04,
+            (2.0 * position.atr_14 / position.entry_price)
+            if position.atr_14 > 0.0 and position.entry_price > 0.0
+            else 0.04,
+        )
+        is_severe_drop = intraday_drop_pct <= -drop_threshold and intraday_rvol >= 3.0
+        is_fractional = abs(float(position.qty) - round(float(position.qty))) > 1e-6
+        is_pre_close_frac = is_fractional and now_ny.time() >= time(15, 50)
+
+        news_velocity_spike = False
+        sentiment_score: float | None = None
+        event_classification: str | None = None
+        analyst_confidence = 0.0
+        independent_sources_count = 0
+
+        if not sec_red_flag and (is_severe_drop or is_pre_close_frac):
+            eval_shock_fn = getattr(self.analyst, "evaluate_shock", None)
+            if callable(eval_shock_fn):
+                try:
+                    shock_res = eval_shock_fn(
+                        symbol=symbol,
+                        sec_events=sec_events,
+                        as_of=now_ny,
+                        log_to_audit=not dry_run,
+                    )
+                    metrics = getattr(shock_res, "anomaly_metrics", None)
+                    report = getattr(shock_res, "report", None)
+                    news_velocity_spike = bool(getattr(metrics, "news_velocity_spike", False))
+                    if report is not None:
+                        sentiment_score = float(getattr(report, "sentiment_score", 0.0))
+                        event_classification = str(getattr(report, "event_classification", ""))
+                        analyst_confidence = float(getattr(report, "confidence_score", 0.0))
+                        independent_sources_count = int(
+                            getattr(report, "independent_sources_count", 0)
+                        )
+                except Exception as exc:
+                    logger.warning("Defensive evaluate_shock skipped for %s: %s", symbol, exc)
+
+        decision = check_defensive_shock_exit(
+            entry_price=position.entry_price,
+            current_price=current_price,
+            current_stop_price=position.current_stop_price,
+            atr_14=position.atr_14,
+            qty=position.qty,
+            intraday_drop_pct=intraday_drop_pct,
+            intraday_rvol=intraday_rvol,
+            news_velocity_spike=news_velocity_spike,
+            sentiment_score=sentiment_score,
+            event_classification=event_classification,
+            analyst_confidence=analyst_confidence,
+            independent_sources_count=independent_sources_count,
+            sec_8k_structural_red_flag=sec_red_flag,
+            now=now_ny,
+        )
+        if not decision.triggered or decision.action == "HOLD":
+            return None
+
+        if decision.action == "TIGHTEN_STOP" and decision.suggested_stop_price is not None:
+            if decision.suggested_stop_price > position.current_stop_price:
+                position.current_stop_price = decision.suggested_stop_price
+                if not dry_run and self.audit_store is not None:
+                    self.audit_store.upsert_position_state(
+                        symbol=symbol,
+                        qty=position.qty,
+                        entry_price=position.entry_price,
+                        current_stop_price=position.current_stop_price,
+                        atr_14=position.atr_14,
+                        opened_at=position.opened_at,
+                        highest_price=position.highest_price or position.entry_price,
+                        stop_order_id=position.stop_order_id,
+                        client_order_id=position.client_order_id,
+                        updated_at=now_ny,
+                        partial_take_profit_done=position.partial_take_profit_done,
+                    )
+            return None
+
+        sell_qty = (
+            round(float(position.qty) * 0.50, 4)
+            if decision.action == "PRE_CLOSE_TRIM_50"
+            else float(position.qty)
+        )
+        emergency_slip = getattr(
+            getattr(self.position_manager, "config", None), "emergency_slippage_pct", 0.015
+        )
+        order_result = self.execution_client.submit_limit_sell(
+            symbol=symbol,
+            qty=sell_qty,
+            reference_price=bid_price,
+            slippage_pct=float(emergency_slip),
+            dry_run=dry_run,
+            reason=decision.reason,
+            metadata={"exit_type": "DEFENSIVE_SHOCK_EXIT", "trigger": decision.details.get("trigger")},
+        )
+        if not dry_run and self.audit_store is not None:
+            if decision.action == "PRE_CLOSE_TRIM_50":
+                rem_qty = round(float(position.qty) - sell_qty, 4)
+                position.qty = rem_qty
+                self.audit_store.upsert_position_state(
+                    symbol=symbol,
+                    qty=rem_qty,
+                    entry_price=position.entry_price,
+                    current_stop_price=position.current_stop_price,
+                    atr_14=position.atr_14,
+                    opened_at=position.opened_at,
+                    highest_price=position.highest_price or position.entry_price,
+                    stop_order_id=position.stop_order_id,
+                    client_order_id=position.client_order_id,
+                    updated_at=now_ny,
+                    partial_take_profit_done=position.partial_take_profit_done,
+                )
+            else:
+                self.audit_store.delete_position_state(symbol)
+
+        return ExitEvaluationResult(
+            symbol=symbol,
+            action="DEFENSIVE_SHOCK_EXIT",
+            should_exit=True,
+            new_stop_price=position.current_stop_price,
+            exit_reason=decision.reason,
+            order_result=order_result,
+        )
+
+    def _detect_technical_shock_context(
+        self,
+        *,
+        symbol: str,
+        hist: Any,
+        ask_price: float,
+        spread_pct: float,
+        fundamentals: Any | None,
+    ) -> tuple[ShockContext, float] | None:
+        """Detect a recent stabilized shock candidate purely from causal OHLCV (zero LLM cost)."""
+        import numpy as np
+        from src.backtest.engine import calculate_rsi_series
+        from src.universe.market_data import calculate_atr, calculate_avg_volume
+
+        if hist is None or getattr(hist, "empty", True) or len(hist) < 70:
+            return None
+        try:
+            opens = (hist["Open"] if "Open" in hist.columns else hist["open"]).dropna().to_numpy(dtype=float)
+            highs = (hist["High"] if "High" in hist.columns else hist["high"]).dropna().to_numpy(dtype=float)
+            lows = (hist["Low"] if "Low" in hist.columns else hist["low"]).dropna().to_numpy(dtype=float)
+            closes_s = (hist["Close"] if "Close" in hist.columns else hist["close"]).dropna().astype(float)
+            closes = closes_s.to_numpy(dtype=float)
+            vols = (hist["Volume"] if "Volume" in hist.columns else hist["volume"]).dropna().to_numpy(dtype=float)
+        except Exception:
+            return None
+
+        n = min(len(opens), len(highs), len(lows), len(closes), len(vols))
+        if n < 70:
+            return None
+
+        rets = closes_s.pct_change()
+        rolling_std = rets.rolling(60, min_periods=30).std(ddof=1).shift(1).to_numpy(dtype=float)
+        ret_arr = rets.to_numpy(dtype=float)
+        rsi_series = calculate_rsi_series(closes_s, period=14)
+        atr_14 = calculate_atr(highs[:n], lows[:n], closes[:n], period=14)
+        if atr_14 <= 0.0:
+            return None
+
+        cur_idx = n - 1
+        rsi_now = float(rsi_series.iloc[cur_idx])
+        rsi_prev = float(rsi_series.iloc[cur_idx - 1])
+        if not (math.isfinite(rsi_now) and math.isfinite(rsi_prev) and rsi_now > rsi_prev):
+            return None
+
+        today_open = float(opens[cur_idx])
+        today_high = float(highs[cur_idx])
+        today_low = float(lows[cur_idx])
+        today_close = ask_price if ask_price > 0.0 else float(closes[cur_idx])
+        ibs = (today_close - today_low) / max(today_high - today_low, 1e-6)
+        if not (today_close > today_open and ibs >= 0.50):
+            return None
+
+        # Scan bars_since_shock in 1..8 for most recent qualifying shock
+        for bars_since in range(1, 9):
+            s_idx = cur_idx - bars_since
+            if s_idx < 20:
+                break
+            std_val = float(rolling_std[s_idx])
+            z_val = (float(ret_arr[s_idx]) / std_val) if (math.isfinite(std_val) and std_val > 1e-8) else 0.0
+            dd5 = ((closes[s_idx] - closes[s_idx - 5]) / closes[s_idx - 5]) if closes[s_idx - 5] > 0 else 0.0
+            avg_v = calculate_avg_volume(vols[: s_idx + 1], period=20, exclude_latest=True)
+            rvol = (float(vols[s_idx]) / avg_v) if avg_v > 0.0 else 0.0
+            if not ((z_val <= -3.0 or dd5 <= -0.08) and rvol >= 2.5):
+                continue
+
+            rsi_at_shock = float(rsi_series.iloc[s_idx])
+            if not math.isfinite(rsi_at_shock):
+                continue
+            if not (
+                (bars_since >= 2 and rsi_at_shock < 35.0)
+                or (bars_since >= 1 and rsi_at_shock < 30.0)
+            ):
+                continue
+
+            shock_low = float(lows[s_idx])
+            if not (today_close > shock_low and today_low >= shock_low * 0.995):
+                continue
+            est_stop = round(max(0.01, shock_low - 0.50 * atr_14), 2)
+            if est_stop >= today_close or (today_close - est_stop) / today_close > self.guardian.config.shock_max_stop_loss_pct:
+                continue
+
+            fcf = getattr(fundamentals, "free_cash_flow", None) if fundamentals is not None else None
+            d_e = getattr(fundamentals, "debt_to_equity", None) if fundamentals is not None else None
+            return (
+                ShockContext(
+                    event_classification=None,
+                    analyst_confidence=0.0,
+                    independent_sources_count=0,
+                    shock_z_score=z_val,
+                    shock_rvol=rvol,
+                    shock_low=shock_low,
+                    bars_since_shock=bars_since,
+                    rsi_14_at_shock=rsi_at_shock,
+                    rsi_14_now=rsi_now,
+                    rsi_14_prev=rsi_prev,
+                    today_open=today_open,
+                    today_high=today_high,
+                    today_low=today_low,
+                    today_close=today_close,
+                    spread_pct=spread_pct,
+                    shock_5d_drawdown=dd5,
+                    sec_8k_structural_red_flag=False,
+                    free_cash_flow=fcf,
+                    debt_to_equity=d_e,
+                    pre_shock_close=float(closes[s_idx - 1]),
+                ),
+                atr_14,
+            )
+        return None
+
+    def _evaluate_shock_reversal_opportunity(
+        self,
+        *,
+        symbol: str,
+        now_ny: datetime,
+        shared_vix: float,
+        dry_run: bool,
+        active_portfolio: Sequence[PortfolioPosition],
+        correlation_matrix: Mapping[tuple[str, str], float] | Mapping[str, float],
+        starting_equity: float,
+        daily_pnl: float,
+        fed_dates: Sequence[datetime],
+        available_capital: float | None,
+        screening: UniverseScreeningResult | None,
+    ) -> TickerPipelineOutcome | None:
+        """Evaluate a stabilized social-shock reversal candidate through AI taxonomy + RiskGuardian."""
+        if not hasattr(self.screener, "market_data"):
+            return None
+        try:
+            hist = self.screener.market_data.get_historical_ohlcv(symbol, period="1y")
+        except Exception:
+            return None
+
+        quote = screening.quote if screening is not None else None
+        fundamentals = screening.fundamentals if screening is not None else None
+        ask_price = (
+            quote.ask_price
+            if quote is not None and quote.ask_price > 0.0
+            else (quote.price if quote is not None and quote.price > 0.0 else 0.0)
+        )
+        spread_pct = quote.spread_pct if quote is not None else 0.0
+
+        detected = self._detect_technical_shock_context(
+            symbol=symbol,
+            hist=hist,
+            ask_price=ask_price,
+            spread_pct=spread_pct,
+            fundamentals=fundamentals,
+        )
+        if detected is None:
+            return None
+        tech_ctx, atr_14 = detected
+        entry_price = ask_price if ask_price > 0.0 else tech_ctx.today_close
+
+        eval_shock_fn = getattr(self.analyst, "evaluate_shock", None)
+        if not callable(eval_shock_fn):
+            return None
+        shock_eval = eval_shock_fn(
+            symbol=symbol,
+            as_of=now_ny,
+            log_to_audit=not dry_run,
+        )
+        if not shock_eval.approved_shock_reversal:
+            return TickerPipelineOutcome(
+                symbol=symbol,
+                stage_reached="shock_analyst",
+                status="rejected_shock_analyst",
+                approved=False,
+                reasons=list(shock_eval.rejection_reasons),
+                screening_result=screening,
+            )
+
+        full_shock_ctx = ShockContext(
+            event_classification=shock_eval.report.event_classification,
+            analyst_confidence=shock_eval.report.confidence_score,
+            independent_sources_count=shock_eval.report.independent_sources_count,
+            shock_z_score=tech_ctx.shock_z_score,
+            shock_rvol=tech_ctx.shock_rvol,
+            shock_low=tech_ctx.shock_low,
+            bars_since_shock=tech_ctx.bars_since_shock,
+            rsi_14_at_shock=tech_ctx.rsi_14_at_shock,
+            rsi_14_now=tech_ctx.rsi_14_now,
+            rsi_14_prev=tech_ctx.rsi_14_prev,
+            today_open=tech_ctx.today_open,
+            today_high=tech_ctx.today_high,
+            today_low=tech_ctx.today_low,
+            today_close=tech_ctx.today_close,
+            spread_pct=tech_ctx.spread_pct,
+            shock_5d_drawdown=tech_ctx.shock_5d_drawdown,
+            sec_8k_structural_red_flag=shock_eval.anomaly_metrics.sec_8k_structural_red_flag,
+            free_cash_flow=tech_ctx.free_cash_flow,
+            debt_to_equity=tech_ctx.debt_to_equity,
+            pre_shock_close=tech_ctx.pre_shock_close,
+        )
+
+        earnings_dts = _parse_earnings_dates(
+            fundamentals.earnings_dates if fundamentals is not None else (),
+            now_ny=now_ny,
+        )
+        sector = self.sector_map.get(symbol, self.default_sector)
+        scale = 1000.0 if self.allow_fractional_shares else 1.0
+        scaled_portfolio = (
+            [
+                PortfolioPosition(
+                    symbol=pos.symbol,
+                    sector=pos.sector,
+                    market_value=pos.effective_market_value * scale,
+                    shares=float(pos.shares) * scale,
+                    avg_price=pos.avg_price,
+                    is_shock_position=pos.is_shock_position,
+                )
+                for pos in active_portfolio
+            ]
+            if self.allow_fractional_shares
+            else active_portfolio
+        )
+        candidate = TradeCandidate(
+            symbol=symbol,
+            sector=sector,
+            entry_price=entry_price,
+            atr=atr_14,
+            earnings_dates=earnings_dts,
+            side="BUY",
+            trade_mode="shock_reversal",
+            shock_context=full_shock_ctx,
+        )
+        context = MarketContext(
+            now=now_ny,
+            vix=shared_vix,
+            starting_equity=starting_equity * scale,
+            daily_pnl=daily_pnl * scale,
+            available_capital=(available_capital * scale) if available_capital is not None else None,
+            portfolio_positions=scaled_portfolio,
+            correlation_matrix=correlation_matrix,
+            fed_dates=fed_dates,
+            earnings_dates=earnings_dts,
+        )
+        decision = self.guardian.evaluate(candidate, context)
+        resolved_shares = (
+            round(decision.recommended_shares / scale, 4)
+            if self.allow_fractional_shares
+            else float(decision.recommended_shares)
+        )
+        self.audit_store.log_guardian_decision(
+            symbol=symbol,
+            action="SHOCK_BUY",
+            approved=decision.approved,
+            veto_reasons=decision.veto_reasons,
+            vix=shared_vix,
+            recommended_shares=float(resolved_shares),
+            recommended_notional=(
+                (decision.position_size.position_value / scale)
+                if decision.position_size is not None
+                else None
+            ),
+            metadata={"dry_run": dry_run, "trade_mode": "shock_reversal"},
+            decided_at=now_ny,
+        )
+        if not decision.approved or decision.position_size is None:
+            return TickerPipelineOutcome(
+                symbol=symbol,
+                stage_reached="shock_guardian",
+                status="vetoed_shock_guardian",
+                approved=False,
+                reasons=list(decision.veto_reasons),
+                screening_result=screening,
+                guardian_decision=decision,
+            )
+
+        order_shares = resolved_shares
+        if self.allow_fractional_shares:
+            if available_capital is not None and entry_price > 0.0:
+                order_shares = min(order_shares, round(max(0.0, (available_capital * 0.995) / entry_price), 4))
+            if order_shares <= 0.0 or order_shares * entry_price < 10.0:
+                return None
+        else:
+            order_shares = int(order_shares)
+            if available_capital is not None and entry_price > 0.0:
+                order_shares = min(order_shares, math.floor(max(0.0, available_capital) / entry_price))
+            if order_shares <= 0:
+                return None
+
+        order_result = self.execution_client.submit_limit_buy(
+            symbol=symbol,
+            qty=order_shares,
+            ask_price=entry_price,
+            stop_loss_price=decision.position_size.stop_price,
+            take_profit_price=tech_ctx.pre_shock_close if (tech_ctx.pre_shock_close or 0.0) > entry_price else None,
+            dry_run=dry_run,
+            metadata={"atr_14": atr_14, "trade_mode": "shock_reversal"},
+        )
+        executed = bool(order_result.submitted) or (
+            dry_run and str(getattr(order_result, "status", "")).lower() == "dry_run"
+        )
+        if executed:
+            self.notifier.notify_trade_executed(
+                symbol=symbol,
+                side=order_result.side,
+                qty=order_result.qty,
+                limit_price=order_result.limit_price,
+                stop_price=order_result.stop_price,
+                dry_run=dry_run,
+            )
+            return TickerPipelineOutcome(
+                symbol=symbol,
+                stage_reached="shock_execution",
+                status="dry_run_executed" if dry_run else "executed",
+                approved=True,
+                reasons=["Social shock reversal executed"],
+                screening_result=screening,
+                guardian_decision=decision,
+                order_result=order_result,
+            )
+        return None
 
     def _notify_veto_and_circuit_breaker(
         self,
@@ -1612,6 +2106,65 @@ class TradingBotOrchestrator:
                 )
             outcomes_by_symbol[symbol] = outcome
 
+        # Optional Offensive Social-Shock Reversal Sleeve (isolated 12.5% / 0.75% risk)
+        if (
+            self.enable_social_anomaly_sleeve
+            and vix_blocked_reason is None
+            and fed_blackout_reason is None
+            and (remaining_cash is None or remaining_cash >= min_cash)
+        ):
+            shock_vix = shared_vix if shared_vix is not None else 18.0
+            active_shock_count = sum(1 for p in active_portfolio if p.is_shock_position)
+            if shock_vix <= self.guardian.config.max_vix and active_shock_count < self.guardian.config.shock_max_positions:
+                for symbol in cleaned_symbols:
+                    if active_shock_count >= self.guardian.config.shock_max_positions:
+                        break
+                    if remaining_cash is not None and remaining_cash < min_cash:
+                        break
+                    if symbol in held_symbols:
+                        continue
+                    cd_until = self._stop_loss_cooldowns.get(symbol)
+                    if cd_until is not None and now_ny < cd_until:
+                        continue
+                    prev_out = outcomes_by_symbol.get(symbol)
+                    if prev_out is not None and prev_out.approved:
+                        continue
+                    try:
+                        shock_outcome = self._evaluate_shock_reversal_opportunity(
+                            symbol=symbol,
+                            now_ny=now_ny,
+                            shared_vix=shock_vix,
+                            dry_run=dry_run,
+                            active_portfolio=active_portfolio,
+                            correlation_matrix=resolved_corr,
+                            starting_equity=starting_equity,
+                            daily_pnl=daily_pnl,
+                            fed_dates=resolved_fed_dates,
+                            available_capital=remaining_cash,
+                            screening=pre_screened_map.get(symbol),
+                        )
+                    except Exception as exc:
+                        logger.warning("Shock reversal evaluation skipped for %s: %s", symbol, exc)
+                        shock_outcome = None
+                    if shock_outcome is not None:
+                        outcomes_by_symbol[symbol] = shock_outcome
+                        if shock_outcome.approved and shock_outcome.order_result is not None:
+                            spent = float(shock_outcome.order_result.qty) * float(shock_outcome.order_result.limit_price)
+                            if remaining_cash is not None:
+                                remaining_cash = max(0.0, remaining_cash - spent)
+                            active_portfolio.append(
+                                PortfolioPosition(
+                                    symbol=symbol,
+                                    sector=self.sector_map.get(symbol, self.default_sector),
+                                    market_value=spent,
+                                    shares=float(shock_outcome.order_result.qty),
+                                    avg_price=float(shock_outcome.order_result.limit_price),
+                                    is_shock_position=True,
+                                )
+                            )
+                            held_symbols.add(symbol)
+                            active_shock_count += 1
+
         outcomes = [
             outcomes_by_symbol[s]
             for s in cleaned_symbols
@@ -1737,6 +2290,22 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--apply-calibration",
         action="store_true",
         help="Persist improved self-calibration parameters and active universe to strategy.local.json",
+    )
+    parser.add_argument(
+        "--backtest-anomalies",
+        action="store_true",
+        help="Run long-horizon (5-10y) shock-reversal vs falling-knife anomaly backtest and exit",
+    )
+    parser.add_argument(
+        "--anomaly-period",
+        default="10y",
+        help="Historical lookback period for --backtest-anomalies (default: 10y)",
+    )
+    parser.add_argument(
+        "--anomaly-cache-dir",
+        type=Path,
+        default=Path("/tmp/trading_bot_anomaly_candles"),
+        help="Isolated parquet cache dir for --backtest-anomalies (default: /tmp/trading_bot_anomaly_candles)",
     )
 
     args = parser.parse_args(list(argv) if argv is not None else None)
@@ -1869,6 +2438,80 @@ def _run_backtest_cli(
     return 0
 
 
+def _run_anomaly_backtest_cli(
+    args: argparse.Namespace,
+    settings: StrategySettings,
+) -> int:
+    """Run a 5-10y historical anomaly/shock-reversal backtest in an isolated /tmp cache."""
+    from src.backtest import AnomalyBacktestConfig, AnomalyBacktestEngine, ParquetCandleStore
+
+    default_shock_extras = ("TSLA", "BA", "CRWD", "UNH", "DIS")
+    if args.tickers is not None:
+        raw_tickers = list(args.tickers)
+    else:
+        raw_tickers = list(dict.fromkeys([*settings.tickers, *default_shock_extras]))
+    symbols = [t.strip().upper() for t in raw_tickers if t.strip()]
+
+    cache_dir = Path(args.anomaly_cache_dir)
+    store = ParquetCandleStore(cache_dir=cache_dir)
+    market_data: dict[str, Any] = {}
+    for sym in symbols:
+        try:
+            df = store.get_or_fetch_candles(sym, period=args.anomaly_period)
+            if df is not None and not df.empty:
+                market_data[sym] = df
+        except Exception as exc:
+            logger.warning("Skipping anomaly history for %s: %s", sym, exc)
+
+    vix_series = None
+    try:
+        vix_df = store.get_or_fetch_candles("^VIX", period=args.anomaly_period)
+        if vix_df is not None and not vix_df.empty and "Close" in vix_df.columns:
+            vix_series = vix_df["Close"]
+    except Exception as exc:
+        logger.warning("Could not load ^VIX for anomaly backtest (%s); using default VIX", exc)
+
+    initial_cap = (
+        settings.max_capital_budget
+        if settings.max_capital_budget > 0.0 and args.initial_capital == 10000.0
+        else args.initial_capital
+    )
+    cfg = AnomalyBacktestConfig(
+        initial_capital=initial_cap,
+        allow_fractional_shares=settings.allow_fractional_shares,
+        cache_dir=cache_dir,
+    )
+    engine = AnomalyBacktestEngine(config=cfg)
+    report = engine.run(
+        market_data=market_data,
+        vix_series=vix_series,
+        sector_map=settings.sector_map,
+    )
+
+    def _fmt_row(run_sum: Any) -> str:
+        fm = run_sum.full_metrics
+        ism = run_sum.is_metrics
+        oosm = run_sum.oos_metrics
+        return (
+            f"{run_sum.name:<36} | Trades={fm.total_trades:3d} | WR={fm.win_rate:5.1%} | "
+            f"PF={fm.profit_factor:4.2f} | Ret={fm.total_return_pct:+6.2%} | DD={fm.max_drawdown_pct:5.2%} | "
+            f"SL%={run_sum.stop_loss_rate:5.1%} | IS_PF={ism.profit_factor:4.2f} | OOS_PF={oosm.profit_factor:4.2f} "
+            f"(OOS_Ret={oosm.total_return_pct:+6.2%}, OOS_DD={oosm.max_drawdown_pct:5.2%})"
+        )
+
+    summary = (
+        "\n=== Anomaly / Shock-Reversal Long-Horizon Backtest ===\n"
+        f"Universe ({len(market_data)}): {', '.join(sorted(market_data.keys()))}\n"
+        f"Period         : {args.anomaly_period} | Detected Shocks: {len(report.detected_shocks)} | Initial Capital: ${initial_cap:,.2f}\n"
+        f"{_fmt_row(report.shock_reversal)}\n"
+        f"{_fmt_row(report.falling_knife)}\n"
+        "======================================================"
+    )
+    logger.info("%s", summary)
+    print(summary)
+    return 0
+
+
 def _build_orchestrator_from_settings(
     db_path: Path,
     settings: StrategySettings,
@@ -1946,6 +2589,7 @@ def _build_orchestrator_from_settings(
         rsi_entry_max=settings.rsi_entry_max,
         allow_fractional_shares=settings.allow_fractional_shares,
         max_capital_budget=settings.max_capital_budget,
+        enable_social_anomaly_sleeve=settings.enable_social_anomaly_sleeve,
     )
 
 
@@ -2201,6 +2845,9 @@ def main(
             settings=settings,
             guardian=orchestrator.guardian if orchestrator is not None else None,
         )
+
+    if args.backtest_anomalies:
+        return _run_anomaly_backtest_cli(args, settings=settings)
 
     if args.calibrate:
         import json as json_module

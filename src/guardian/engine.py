@@ -14,6 +14,7 @@ from src.guardian.rules import (
     check_circuit_breaker,
     check_economic_calendar,
     check_sector_correlation,
+    check_shock_reversal_entry,
     check_vix_regime,
 )
 from src.guardian.sizing import calculate_atr_position_size, calculate_fractional_kelly
@@ -64,6 +65,38 @@ class RiskGuardian:
             ),
         ]
 
+        is_shock_mode = candidate.trade_mode == "shock_reversal"
+        shock_stop_price: float | None = None
+        if is_shock_mode:
+            shock_rule = check_shock_reversal_entry(
+                entry_price=candidate.entry_price,
+                atr=candidate.atr,
+                vix=context.vix,
+                shock_context=candidate.shock_context,
+                max_vix=self.config.max_vix,
+                max_stop_loss_pct=self.config.shock_max_stop_loss_pct,
+            )
+            rule_results.append(shock_rule)
+            if shock_rule.passed:
+                raw_stop = shock_rule.details.get("shock_stop_price")
+                if isinstance(raw_stop, (int, float)) and raw_stop > 0.0:
+                    shock_stop_price = float(raw_stop)
+
+            active_shock_positions = [
+                pos for pos in context.portfolio_positions if pos.is_shock_position
+            ]
+            if len(active_shock_positions) >= self.config.shock_max_positions:
+                rule_results.append(
+                    RuleResult(
+                        rule_name="shock_sleeve_limit",
+                        passed=False,
+                        reason=(
+                            f"Shock sub-sleeve position limit reached "
+                            f"({len(active_shock_positions)} >= {self.config.shock_max_positions})"
+                        ),
+                    )
+                )
+
         veto_reasons = [result.reason for result in rule_results if not result.passed]
         if veto_reasons:
             return GuardianDecision(
@@ -105,19 +138,53 @@ class RiskGuardian:
                 max_allocation_pct=self.config.max_asset_exposure_pct,
             )
 
-        position_size = calculate_atr_position_size(
-            capital=capital,
-            risk_per_trade=self.config.risk_per_trade_pct,
-            entry_price=candidate.entry_price,
-            atr=candidate.atr,
-            atr_multiplier=self.config.atr_multiplier,
-            max_asset_exposure_pct=self.config.max_asset_exposure_pct,
-            max_sector_exposure_pct=self.config.max_sector_exposure_pct,
-            current_sector_exposure_pct=current_sector_exposure_pct,
-            kelly_cap_pct=kelly_cap_pct,
-            max_stop_loss_pct=self.config.max_stop_loss_pct,
-            available_capital=context.available_capital,
-        )
+        if is_shock_mode:
+            current_shock_value = sum(
+                pos.effective_market_value
+                for pos in context.portfolio_positions
+                if pos.is_shock_position
+            )
+            remaining_shock_budget = max(
+                0.0, capital * self.config.shock_max_portfolio_exposure_pct - current_shock_value
+            )
+            effective_avail = (
+                min(context.available_capital, remaining_shock_budget)
+                if context.available_capital is not None
+                else remaining_shock_budget
+            )
+            custom_stop_dist = (
+                candidate.entry_price - shock_stop_price
+                if shock_stop_price is not None and shock_stop_price < candidate.entry_price
+                else None
+            )
+            position_size = calculate_atr_position_size(
+                capital=capital,
+                risk_per_trade=self.config.shock_risk_per_trade_pct,
+                entry_price=candidate.entry_price,
+                atr=candidate.atr,
+                atr_multiplier=self.config.atr_multiplier,
+                max_asset_exposure_pct=self.config.shock_max_asset_exposure_pct,
+                max_sector_exposure_pct=self.config.max_sector_exposure_pct,
+                current_sector_exposure_pct=current_sector_exposure_pct,
+                kelly_cap_pct=kelly_cap_pct,
+                max_stop_loss_pct=self.config.shock_max_stop_loss_pct,
+                available_capital=effective_avail,
+                custom_stop_distance=custom_stop_dist,
+            )
+        else:
+            position_size = calculate_atr_position_size(
+                capital=capital,
+                risk_per_trade=self.config.risk_per_trade_pct,
+                entry_price=candidate.entry_price,
+                atr=candidate.atr,
+                atr_multiplier=self.config.atr_multiplier,
+                max_asset_exposure_pct=self.config.max_asset_exposure_pct,
+                max_sector_exposure_pct=self.config.max_sector_exposure_pct,
+                current_sector_exposure_pct=current_sector_exposure_pct,
+                kelly_cap_pct=kelly_cap_pct,
+                max_stop_loss_pct=self.config.max_stop_loss_pct,
+                available_capital=context.available_capital,
+            )
 
         if position_size.shares <= 0:
             return GuardianDecision(

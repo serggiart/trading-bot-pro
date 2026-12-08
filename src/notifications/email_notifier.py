@@ -262,7 +262,7 @@ class EmailNotifier:
             "PEAK_PARTIAL_EXIT",
             "PEAK_EXHAUSTION_EXIT",
         }
-        is_emergency = act == "EMERGENCY_EXIT"
+        is_emergency = act in {"EMERGENCY_EXIT", "DEFENSIVE_SHOCK_EXIT"}
 
         if is_win:
             badge_bg = "#16a34a"

@@ -16,11 +16,16 @@ from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types
 
+from src.analyst.anomaly import compute_social_anomaly_metrics
 from src.analyst.models import (
     AnalystConfig,
     AnalystEvaluationResult,
     AnalystReport,
     NewsItem,
+    SecFilingEvent,
+    ShockClassificationReport,
+    ShockEvaluationResult,
+    SocialAnomalyMetrics,
 )
 from src.analyst.news import NewsAggregator
 from src.storage import TradingAuditStore
@@ -79,6 +84,66 @@ def evaluate_report_gates(
     if report.manipulation_risk:
         reasons.append("manipulation_risk flagged True")
     return reasons
+
+
+def evaluate_shock_report_gates(
+    report: ShockClassificationReport,
+    anomaly_metrics: SocialAnomalyMetrics,
+    *,
+    min_confidence: float = 0.75,
+    min_offensive_sources: int = 3,
+    min_defensive_sources: int = 2,
+) -> tuple[bool, list[str], bool, list[str]]:
+    """Apply deterministic offensive (shock_reversal) & defensive exit gates to a shock report.
+
+    Does NOT apply ``min_sentiment_score >= -0.10`` because social shocks are negative by definition.
+    Returns ``(approved_shock_reversal, rejection_reasons, defensive_exit_triggered, defensive_reasons)``.
+    """
+    rejection_reasons: list[str] = []
+    if anomaly_metrics.sec_8k_structural_red_flag:
+        rejection_reasons.append(
+            f"SEC 8-K structural red flag detected (items: {', '.join(anomaly_metrics.sec_8k_items)})"
+        )
+    if report.event_classification != "TRANSIENT_SOCIAL_SHOCK":
+        rejection_reasons.append(
+            f"event_classification is {report.event_classification} (must be TRANSIENT_SOCIAL_SHOCK)"
+        )
+    if not report.fundamentals_intact:
+        rejection_reasons.append("fundamentals_intact is False")
+    if report.is_contagion_or_systemic:
+        rejection_reasons.append("is_contagion_or_systemic is True")
+    if report.manipulation_risk:
+        rejection_reasons.append("manipulation_risk flagged True")
+    if report.confidence_score < min_confidence:
+        rejection_reasons.append(
+            f"confidence_score {report.confidence_score:.2f} < {min_confidence:.2f}"
+        )
+    if report.independent_sources_count < min_offensive_sources:
+        rejection_reasons.append(
+            f"independent_sources_count {report.independent_sources_count} < {min_offensive_sources}"
+        )
+
+    defensive_reasons: list[str] = []
+    if anomaly_metrics.sec_8k_structural_red_flag:
+        defensive_reasons.append(
+            f"Deterministic SEC 8-K structural red flag ({', '.join(anomaly_metrics.sec_8k_items)})"
+        )
+    elif (
+        report.event_classification == "STRUCTURAL_IMPAIRMENT"
+        and report.confidence_score >= min_confidence
+        and report.independent_sources_count >= min_defensive_sources
+    ):
+        defensive_reasons.append(
+            f"Confirmed STRUCTURAL_IMPAIRMENT (confidence={report.confidence_score:.2f}, "
+            f"sources={report.independent_sources_count}, category={report.catalyst_category})"
+        )
+
+    return (
+        len(rejection_reasons) == 0,
+        rejection_reasons,
+        len(defensive_reasons) > 0,
+        defensive_reasons,
+    )
 
 
 def _select_prompt_articles(
@@ -211,6 +276,80 @@ def _parse_analyst_report(response: Any) -> AnalystReport:
         return AnalystReport.model_validate_json(text)
 
     raise ValueError("Gemini response did not contain a parseable AnalystReport")
+
+
+def _parse_shock_report(response: Any) -> ShockClassificationReport:
+    """Extract and validate ShockClassificationReport from a google-genai response."""
+    parsed = getattr(response, "parsed", None)
+    if isinstance(parsed, ShockClassificationReport):
+        return parsed
+    if isinstance(parsed, dict):
+        return ShockClassificationReport.model_validate(parsed)
+
+    text = getattr(response, "text", None)
+    if isinstance(text, str) and text.strip():
+        return ShockClassificationReport.model_validate_json(text)
+
+    raise ValueError("Gemini response did not contain a parseable ShockClassificationReport")
+
+
+def _build_shock_analysis_prompt(
+    symbol: str,
+    news_items: Sequence[NewsItem],
+    sources: Sequence[str],
+    anomaly_metrics: SocialAnomalyMetrics,
+    sec_events: Sequence[SecFilingEvent],
+    config: AnalystConfig,
+) -> str:
+    """Build a conservative prompt classifying a social/corporate shock event."""
+    prompt_items = _select_prompt_articles(news_items, config.max_prompt_articles)
+    formatted_articles = (
+        "\n".join(
+            f"- [{item.published_at.isoformat()}] ({item.provider}/{item.source}) {item.headline}"
+            + (
+                f" — {_truncate_text(item.summary, config.max_summary_chars)}"
+                if item.summary
+                else ""
+            )
+            for item in prompt_items
+        )
+        if prompt_items
+        else "- No recent news articles found."
+    )
+    sec_section = (
+        "\n".join(
+            f"- [{ev.filing_date}] {ev.form} items={ev.items} "
+            f"(structural_red_flag={ev.is_structural_red_flag})"
+            for ev in sec_events
+        )
+        if sec_events
+        else "- None in last 7 days."
+    )
+    sources_summary = ", ".join(sources) if sources else "None"
+    return (
+        f"Classify the corporate/social shock event affecting equity ticker {symbol}.\n"
+        f"Social Velocity & Anomaly Metrics:\n"
+        f"- 24h Articles: {anomaly_metrics.count_24h} | 14d Baseline Mean: {anomaly_metrics.baseline_mean_14d:.2f}\n"
+        f"- Velocity Ratio 24h: {anomaly_metrics.velocity_ratio_24h:.2f}x | Z-Score: {anomaly_metrics.velocity_zscore:.2f}\n"
+        f"- 6h Burst Ratio: {anomaly_metrics.burst_ratio_6h:.2f}x | 1h Burst Ratio: {anomaly_metrics.burst_ratio_1h:.2f}x\n"
+        f"- Distinct Normalized Sources (24h): {anomaly_metrics.distinct_sources_24h} ({sources_summary})\n"
+        f"- Negative Headline Ratio: {anomaly_metrics.negative_headline_ratio:.2%}\n\n"
+        f"Recent SEC EDGAR 8-K Filings (7d):\n{sec_section}\n\n"
+        f"Recent News (America/New_York):\n{formatted_articles}\n\n"
+        f"Strict Conservative Risk-Committee Classification Rules:\n"
+        f"1. Classify as TRANSIENT_SOCIAL_SHOCK ONLY if: (a) trigger is reputational/PR crisis, "
+        f"executive scandal/comment without accounting fraud, contained operational outage, or "
+        f"viral competitor fear; (b) core cash flow, customer demand, and solvency remain intact; "
+        f"(c) corroborated by >=3 independent non-syndicated sources.\n"
+        f"2. Classify as STRUCTURAL_IMPAIRMENT (default when uncertain) if: formal SEC/DOJ fraud "
+        f"probe, financial restatement, insolvency/liquidity crisis, loss of >20% core revenue, "
+        f"regulatory ban of core product, or severe structural guidance collapse.\n"
+        f"3. Classify as MACRO_SYSTEMIC_SHOCK if driven by broad macro/tariffs/rates/geopolitics.\n"
+        f"4. Classify as NO_SHOCK_OR_NOISE if routine chatter or uncorroborated rumor.\n"
+        f"5. CONSERVATIVE BIAS: When ambiguous between transient and structural damage, ALWAYS "
+        f"classify as STRUCTURAL_IMPAIRMENT or NO_SHOCK_OR_NOISE.\n"
+        f"6. Provide a concise rationale."
+    )
 
 
 class GeminiAnalyst:
@@ -441,6 +580,155 @@ class GeminiAnalyst:
             rejection_reasons=rejection_reasons,
             report=report,
             relative_volume=relative_volume,
+            news_count=len(items),
+            sources=sources,
+            signal_id=signal_id,
+        )
+
+    def evaluate_shock(
+        self,
+        symbol: str,
+        news_items: Sequence[NewsItem] | None = None,
+        baseline_items_14d: Sequence[NewsItem] | None = None,
+        sec_events: Sequence[SecFilingEvent] | None = None,
+        as_of: datetime | None = None,
+        log_to_audit: bool = True,
+    ) -> ShockEvaluationResult:
+        """Classify a social/corporate shock event via Gemini with deterministic SEC 8-K override."""
+        normalized_symbol = symbol.strip().upper()
+        if not normalized_symbol:
+            raise ValueError("symbol must be a non-empty string")
+
+        if news_items is None:
+            collected = self.news_aggregator.fetch_news(
+                normalized_symbol,
+                lookback_hours=self.config.lookback_hours,
+                as_of=as_of,
+            )
+            if hasattr(self.news_aggregator, "fetch_google_news_rss"):
+                collected.extend(
+                    self.news_aggregator.fetch_google_news_rss(
+                        normalized_symbol,
+                        lookback_days=1,
+                        as_of=as_of,
+                    )
+                )
+            items = NewsAggregator.deduplicate(collected)
+        else:
+            items = NewsAggregator.deduplicate(news_items)
+
+        if sec_events is None:
+            resolved_sec = (
+                self.news_aggregator.fetch_sec_8k_events(normalized_symbol, as_of=as_of)
+                if hasattr(self.news_aggregator, "fetch_sec_8k_events")
+                else []
+            )
+        else:
+            resolved_sec = list(sec_events)
+
+        sources = NewsAggregator.distinct_sources(items)
+        anomaly_metrics = compute_social_anomaly_metrics(
+            symbol=normalized_symbol,
+            recent_items=items,
+            baseline_items_14d=baseline_items_14d,
+            sec_events=resolved_sec,
+            as_of=as_of,
+        )
+
+        # Deterministic SEC 8-K structural override short-circuits LLM optimism
+        if anomaly_metrics.sec_8k_structural_red_flag:
+            report = ShockClassificationReport(
+                ticker=normalized_symbol,
+                event_classification="STRUCTURAL_IMPAIRMENT",
+                catalyst_category="accounting_fraud_insolvency",
+                sentiment_score=-0.95,
+                confidence_score=1.0,
+                independent_sources_count=max(len(sources), 1),
+                fundamentals_intact=False,
+                is_contagion_or_systemic=False,
+                manipulation_risk=False,
+                rationale=(
+                    f"Deterministic SEC EDGAR 8-K structural red flag override "
+                    f"(items: {', '.join(anomaly_metrics.sec_8k_items)})."
+                ),
+            )
+            sec_override = True
+        else:
+            prompt = _build_shock_analysis_prompt(
+                symbol=normalized_symbol,
+                news_items=items,
+                sources=sources,
+                anomaly_metrics=anomaly_metrics,
+                sec_events=resolved_sec,
+                config=self.config,
+            )
+            client = self._get_client()
+            gen_config = types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=ShockClassificationReport,
+                temperature=0.05,
+                http_options=types.HttpOptions(
+                    timeout=self.config.request_timeout_ms,
+                    retry_options=types.HttpRetryOptions(attempts=self.config.retry_attempts),
+                ),
+            )
+            candidate_models = self._ordered_candidate_models()
+            response: Any = None
+            last_exc: Exception | None = None
+            for idx, model_id in enumerate(candidate_models):
+                try:
+                    response = client.models.generate_content(
+                        model=model_id,
+                        contents=prompt,
+                        config=gen_config,
+                    )
+                    self._model_cooldowns.pop(model_id, None)
+                    break
+                except genai_errors.APIError as exc:
+                    status_code = getattr(exc, "code", None)
+                    if status_code in _RETRYABLE_MODEL_STATUS_CODES:
+                        self._mark_model_cooldown(model_id)
+                        if idx < len(candidate_models) - 1:
+                            last_exc = exc
+                            continue
+                    raise
+                except (httpx.TimeoutException, TimeoutError) as exc:
+                    self._mark_model_cooldown(model_id)
+                    if idx < len(candidate_models) - 1:
+                        last_exc = exc
+                        continue
+                    raise
+            if response is None and last_exc is not None:
+                raise last_exc
+            report = _parse_shock_report(response)
+            sec_override = False
+
+        approved_reversal, rej_reasons, def_exit, def_reasons = evaluate_shock_report_gates(
+            report=report,
+            anomaly_metrics=anomaly_metrics,
+        )
+
+        signal_id: int | None = None
+        if log_to_audit and self._audit_store is not None:
+            signal_id = self._audit_store.log_ai_signal(
+                symbol=normalized_symbol,
+                sentiment=map_sentiment_label(report.sentiment_score),
+                confidence_score=report.confidence_score,
+                consensus_count=report.independent_sources_count,
+                sources=sources,
+                rationale=f"[{report.event_classification}] {report.rationale}",
+                passed_threshold=approved_reversal,
+            )
+
+        return ShockEvaluationResult(
+            ticker=normalized_symbol,
+            approved_shock_reversal=approved_reversal,
+            defensive_exit_triggered=def_exit,
+            rejection_reasons=rej_reasons,
+            defensive_reasons=def_reasons,
+            report=report,
+            anomaly_metrics=anomaly_metrics,
+            sec_override_applied=sec_override,
             news_count=len(items),
             sources=sources,
             signal_id=signal_id,

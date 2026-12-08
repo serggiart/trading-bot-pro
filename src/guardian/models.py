@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Mapping, Sequence
+from typing import Any, Literal, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
 NY_TZ = ZoneInfo("America/New_York")
@@ -36,6 +36,53 @@ class GuardianConfig:
     max_sector_exposure_pct: float = 0.35
     use_kelly_cap: bool = True
     max_stop_loss_pct: float = 0.0
+    shock_max_portfolio_exposure_pct: float = 0.20
+    shock_max_asset_exposure_pct: float = 0.125
+    shock_risk_per_trade_pct: float = 0.0075
+    shock_max_stop_loss_pct: float = 0.08
+    shock_max_positions: int = 1
+
+
+TradeMode = Literal["normal", "shock_reversal"]
+DefensiveExitAction = Literal["HOLD", "TIGHTEN_STOP", "PRE_CLOSE_TRIM_50", "DEFENSIVE_SHOCK_EXIT"]
+
+
+@dataclass(frozen=True, slots=True)
+class ShockContext:
+    """Deterministic shock-event microstructure, taxonomy, and solvency inputs."""
+
+    event_classification: str | None
+    analyst_confidence: float
+    independent_sources_count: int
+    shock_z_score: float
+    shock_rvol: float
+    shock_low: float
+    bars_since_shock: int
+    rsi_14_at_shock: float
+    rsi_14_now: float
+    rsi_14_prev: float
+    today_open: float
+    today_high: float
+    today_low: float
+    today_close: float
+    spread_pct: float = 0.0
+    shock_5d_drawdown: float = 0.0
+    sec_8k_structural_red_flag: bool = False
+    free_cash_flow: float | None = None
+    debt_to_equity: float | None = None
+    pre_shock_close: float | None = None
+    shock_stop_atr_mult: float = 0.50
+
+
+@dataclass(frozen=True, slots=True)
+class DefensiveExitDecision:
+    """Deterministic defensive exit/tightening verdict for an open position under shock."""
+
+    action: DefensiveExitAction
+    triggered: bool
+    reason: str
+    suggested_stop_price: float | None = None
+    details: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +94,7 @@ class PortfolioPosition:
     market_value: float = 0.0
     shares: float = 0.0
     avg_price: float = 0.0
+    is_shock_position: bool = False
 
     @property
     def effective_market_value(self) -> float:
@@ -70,6 +118,8 @@ class TradeCandidate:
     payoff_ratio: float | None = None
     earnings_dates: Sequence[datetime] = ()
     side: str = "BUY"
+    trade_mode: TradeMode = "normal"
+    shock_context: ShockContext | None = None
 
 
 @dataclass(slots=True)

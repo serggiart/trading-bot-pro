@@ -529,3 +529,209 @@ def test_guardian_available_capital_caps_spend_without_distorting_sector_exposur
     assert zero_dec.recommended_shares == 0
     assert zero_dec.position_size is not None
     assert zero_dec.position_size.capped_by == "available_capital"
+
+
+def _make_valid_shock_ctx(**overrides) -> object:
+    from src.guardian import ShockContext
+
+    base = dict(
+        event_classification="TRANSIENT_SOCIAL_SHOCK",
+        analyst_confidence=0.80,
+        independent_sources_count=4,
+        shock_z_score=-3.5,
+        shock_rvol=3.2,
+        shock_low=94.0,
+        bars_since_shock=2,
+        rsi_14_at_shock=32.0,
+        rsi_14_now=36.0,
+        rsi_14_prev=33.0,
+        today_open=95.0,
+        today_high=99.0,
+        today_low=94.5,
+        today_close=98.0,
+        spread_pct=0.002,
+        shock_5d_drawdown=-0.10,
+        sec_8k_structural_red_flag=False,
+        free_cash_flow=500_000_000.0,
+        debt_to_equity=0.8,
+        pre_shock_close=110.0,
+    )
+    base.update(overrides)
+    return ShockContext(**base)
+
+
+def test_shock_reversal_entry_boundary_vetoes_and_approvals() -> None:
+    from src.guardian import check_shock_reversal_entry
+
+    # Valid boundary approval: VIX == 30.0, bars == 2 with RSI_at_shock < 35, confidence == 0.75, sources == 3
+    ok = check_shock_reversal_entry(
+        entry_price=98.0,
+        atr=2.0,
+        vix=30.0,
+        shock_context=_make_valid_shock_ctx(analyst_confidence=0.75, independent_sources_count=3),
+    )
+    assert ok.passed is True
+    assert ok.details["shock_stop_price"] == pytest.approx(93.0)
+
+    # Valid day-1 approval ONLY when extreme oversold RSI < 30
+    ok_day1 = check_shock_reversal_entry(
+        entry_price=98.0,
+        atr=2.0,
+        vix=22.0,
+        shock_context=_make_valid_shock_ctx(bars_since_shock=1, rsi_14_at_shock=28.0),
+    )
+    assert ok_day1.passed is True
+
+    # Veto: day 1 with RSI 32 (requires bars >= 2)
+    veto_day1 = check_shock_reversal_entry(
+        entry_price=98.0,
+        atr=2.0,
+        vix=22.0,
+        shock_context=_make_valid_shock_ctx(bars_since_shock=1, rsi_14_at_shock=32.0),
+    )
+    assert veto_day1.passed is False
+
+    # Veto: day 0 falling knife
+    assert check_shock_reversal_entry(
+        entry_price=98.0, atr=2.0, vix=20.0, shock_context=_make_valid_shock_ctx(bars_since_shock=0)
+    ).passed is False
+
+    # Veto: STRUCTURAL_IMPAIRMENT & SEC 8-K red flag
+    assert check_shock_reversal_entry(
+        entry_price=98.0,
+        atr=2.0,
+        vix=20.0,
+        shock_context=_make_valid_shock_ctx(event_classification="STRUCTURAL_IMPAIRMENT"),
+    ).passed is False
+    assert check_shock_reversal_entry(
+        entry_price=98.0,
+        atr=2.0,
+        vix=20.0,
+        shock_context=_make_valid_shock_ctx(sec_8k_structural_red_flag=True),
+    ).passed is False
+
+    # Veto: VIX > 30
+    assert check_shock_reversal_entry(
+        entry_price=98.0, atr=2.0, vix=30.01, shock_context=_make_valid_shock_ctx()
+    ).passed is False
+
+    # Veto: shock stop > 8% (shock_low=85 -> stop=84 on entry=98 -> 14.3% > 8%)
+    assert check_shock_reversal_entry(
+        entry_price=98.0, atr=2.0, vix=20.0, shock_context=_make_valid_shock_ctx(shock_low=85.0, today_low=86.0)
+    ).passed is False
+
+    # Veto: floor breached (today_low < shock_low * 0.995)
+    assert check_shock_reversal_entry(
+        entry_price=98.0, atr=2.0, vix=20.0, shock_context=_make_valid_shock_ctx(today_low=92.0)
+    ).passed is False
+
+    # Veto: solvency negative FCF or negative/excessive D/E
+    assert check_shock_reversal_entry(
+        entry_price=98.0, atr=2.0, vix=20.0, shock_context=_make_valid_shock_ctx(free_cash_flow=-1.0)
+    ).passed is False
+    assert check_shock_reversal_entry(
+        entry_price=98.0, atr=2.0, vix=20.0, shock_context=_make_valid_shock_ctx(debt_to_equity=-0.5)
+    ).passed is False
+
+
+def test_guardian_shock_reversal_dual_sleeve_sizing_and_slot_limit() -> None:
+    guardian = RiskGuardian(
+        GuardianConfig(
+            max_vix=30.0,
+            shock_max_portfolio_exposure_pct=0.20,
+            shock_max_asset_exposure_pct=0.125,
+            shock_risk_per_trade_pct=0.0075,
+            shock_max_stop_loss_pct=0.08,
+            shock_max_positions=1,
+        )
+    )
+    cand = TradeCandidate(
+        symbol="NVDA",
+        sector="Technology",
+        entry_price=98.0,
+        atr=2.0,
+        trade_mode="shock_reversal",
+        shock_context=_make_valid_shock_ctx(),
+    )
+    # $10,000 equity -> 0.75% risk = $75 / $5 stop_distance = 15 shares ($1,470), capped by 12.5% ($1,250) -> 12 shares
+    ctx = MarketContext(
+        now=datetime(2026, 11, 18, 10, 30, tzinfo=NY_TZ),
+        vix=22.0,
+        starting_equity=10_000.0,
+        daily_pnl=0.0,
+    )
+    dec = guardian.evaluate(cand, ctx)
+    assert dec.approved is True
+    assert dec.position_size is not None
+    assert dec.position_size.stop_price == pytest.approx(93.0)
+    assert dec.recommended_shares == 12
+    assert dec.position_size.capped_by == "asset_exposure"
+
+    # Second shock position blocked when shock_max_positions=1
+    ctx_full = MarketContext(
+        now=datetime(2026, 11, 18, 10, 30, tzinfo=NY_TZ),
+        vix=22.0,
+        starting_equity=10_000.0,
+        daily_pnl=0.0,
+        portfolio_positions=[
+            PortfolioPosition(
+                symbol="CRWD",
+                sector="Technology",
+                market_value=1_000.0,
+                shares=4,
+                avg_price=250.0,
+                is_shock_position=True,
+            )
+        ],
+    )
+    dec_full = guardian.evaluate(cand, ctx_full)
+    assert dec_full.approved is False
+    assert any("sub-sleeve" in r.lower() for r in dec_full.veto_reasons)
+
+
+def test_defensive_shock_exit_triggers_a_b_and_c() -> None:
+    from src.guardian import check_defensive_shock_exit
+
+    # Trigger B: SEC 8-K structural red flag -> immediate DEFENSIVE_SHOCK_EXIT
+    trig_b_sec = check_defensive_shock_exit(
+        entry_price=100.0, current_price=98.0, current_stop_price=94.0, atr_14=2.0, qty=1.5,
+        sec_8k_structural_red_flag=True,
+    )
+    assert trig_b_sec.action == "DEFENSIVE_SHOCK_EXIT" and trig_b_sec.triggered is True
+
+    # Trigger B: LLM STRUCTURAL_IMPAIRMENT with conf >= 0.75 and sources >= 2
+    trig_b_llm = check_defensive_shock_exit(
+        entry_price=100.0, current_price=98.0, current_stop_price=94.0, atr_14=2.0, qty=1.5,
+        event_classification="STRUCTURAL_IMPAIRMENT", analyst_confidence=0.80, independent_sources_count=2,
+    )
+    assert trig_b_llm.action == "DEFENSIVE_SHOCK_EXIT" and trig_b_llm.triggered is True
+
+    # Trigger A1: Severe intraday drop + RVOL >= 3.0 + negative news spike -> DEFENSIVE_SHOCK_EXIT
+    trig_a_exit = check_defensive_shock_exit(
+        entry_price=100.0, current_price=94.5, current_stop_price=92.0, atr_14=2.0, qty=1.5,
+        intraday_drop_pct=-0.055, intraday_rvol=3.5, news_velocity_spike=True, sentiment_score=-0.65,
+    )
+    assert trig_a_exit.action == "DEFENSIVE_SHOCK_EXIT"
+
+    # Trigger A2: Severe intraday drop + RVOL >= 3.0 without confirmed news -> TIGHTEN_STOP
+    trig_a_tight = check_defensive_shock_exit(
+        entry_price=100.0, current_price=95.0, current_stop_price=92.0, atr_14=2.0, qty=1.5,
+        intraday_drop_pct=-0.05, intraday_rvol=3.2, news_velocity_spike=False,
+    )
+    assert trig_a_tight.action == "TIGHTEN_STOP"
+    assert trig_a_tight.suggested_stop_price == pytest.approx(94.05)
+
+    # Trigger C: Pre-close 15:52 ET fractional guard -> PRE_CLOSE_TRIM_50 (or full if < $10 rem)
+    trig_c_trim = check_defensive_shock_exit(
+        entry_price=100.0, current_price=98.0, current_stop_price=92.0, atr_14=2.0, qty=1.25,
+        news_velocity_spike=True, sentiment_score=-0.40,
+        now=datetime(2026, 11, 18, 15, 52, tzinfo=NY_TZ),
+    )
+    assert trig_c_trim.action == "PRE_CLOSE_TRIM_50"
+
+    trig_c_full = check_defensive_shock_exit(
+        entry_price=100.0, current_price=98.0, current_stop_price=92.0, atr_14=2.0, qty=0.15,
+        news_velocity_spike=True, sentiment_score=-0.40,
+        now=datetime(2026, 11, 18, 15, 52, tzinfo=NY_TZ),
+    )
+    assert trig_c_full.action == "DEFENSIVE_SHOCK_EXIT"

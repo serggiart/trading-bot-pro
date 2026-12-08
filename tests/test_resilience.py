@@ -1331,3 +1331,243 @@ def test_email_notifier_labels_fractional_positions_as_soft_stop_local() -> None
         open_positions=[SimpleNamespace(symbol="AAPL", shares=0.525)],
     ) is True
     assert sent[1][2] is not None and "SOFT-STOP LOCAL" in sent[1][2]
+
+
+def _make_live_shock_ohlcv_df():
+    import numpy as np
+    import pandas as pd
+
+    dates = pd.bdate_range("2026-07-01", periods=80)
+    rng = np.random.default_rng(7)
+    closes = np.empty(80, dtype=np.float64)
+    closes[0] = 100.0
+    for i in range(1, 77):
+        closes[i] = closes[i - 1] * (1.0 + rng.normal(0.0005, 0.007))
+    opens = closes * 0.999
+    highs = closes * 1.008
+    lows = closes * 0.992
+    vols = np.full(80, 1_000_000.0)
+
+    # Bar 77 (2 bars ago): -10% shock with 4x RVOL
+    pre = closes[76]
+    opens[77] = pre * 0.91
+    highs[77] = pre * 0.92
+    lows[77] = pre * 0.885
+    closes[77] = pre * 0.895
+    vols[77] = 4_000_000.0
+
+    # Bar 78 (1 bar ago): weak hold
+    opens[78] = closes[77] * 0.998
+    highs[78] = closes[77] * 1.003
+    lows[78] = lows[77] * 1.002
+    closes[78] = closes[77] * 0.997
+    vols[78] = 2_000_000.0
+
+    # Bar 79 (today): green reversal candle (IBS > 0.70, RSI turning up, floor held)
+    opens[79] = closes[78] * 1.002
+    lows[79] = lows[77] * 1.005
+    closes[79] = closes[78] * 1.025
+    highs[79] = closes[79] * 1.004
+    vols[79] = 1_800_000.0
+
+    return pd.DataFrame(
+        {"Open": opens, "High": highs, "Low": lows, "Close": closes, "Volume": vols},
+        index=dates,
+    )
+
+
+def test_live_social_anomaly_sleeve_approves_transient_and_vetoes_structural(tmp_path: Path) -> None:
+    from src.analyst import ShockClassificationReport, ShockEvaluationResult, SocialAnomalyMetrics
+    from src.universe import FundamentalData, MarketQuote, UniverseScreeningResult
+
+    store = TradingAuditStore(tmp_path / "live_shock.db")
+    now_ny = datetime(2026, 11, 18, 10, 30, tzinfo=NY_TIMEZONE)
+    df = _make_live_shock_ohlcv_df()
+    cur_px = float(df["Close"].iloc[-1])
+
+    mock_screener = MagicMock()
+    mock_screener.market_data = MagicMock()
+    mock_screener.market_data.get_historical_ohlcv.return_value = df
+    mock_screener.screen_symbol.return_value = UniverseScreeningResult(
+        symbol="NVDA",
+        passed=False,
+        rejection_reasons=["Downtrend: price < SMA(200)"],
+        quote=MarketQuote(
+            symbol="NVDA",
+            price=cur_px,
+            bid_price=cur_px - 0.02,
+            ask_price=cur_px,
+            spread_pct=0.0005,
+            volume=1_800_000.0,
+        ),
+        fundamentals=FundamentalData(
+            symbol="NVDA", free_cash_flow=10e9, debt_to_equity=0.4, earnings_dates=[]
+        ),
+    )
+
+    mock_analyst = MagicMock()
+    mock_exec = MagicMock()
+    mock_exec.submit_limit_buy.return_value = SimpleNamespace(
+        submitted=True,
+        client_order_id="shock-nvda-1",
+        broker_order_id="brk-shock-1",
+        symbol="NVDA",
+        side="BUY",
+        qty=0.65,
+        limit_price=cur_px,
+        stop_price=round(float(df["Low"].iloc[77]) - 1.0, 2),
+        order_type="limit",
+        status="accepted",
+        reason="",
+    )
+    mock_notifier = MagicMock()
+
+    bot = TradingBotOrchestrator(
+        screener=mock_screener,
+        analyst=mock_analyst,
+        execution_client=mock_exec,
+        audit_store=store,
+        notifier=mock_notifier,
+        allow_fractional_shares=True,
+        enable_social_anomaly_sleeve=True,
+    )
+
+    # 1) TRANSIENT_SOCIAL_SHOCK -> approved & executed in isolated shock sub-sleeve
+    mock_analyst.evaluate_shock.return_value = ShockEvaluationResult(
+        ticker="NVDA",
+        approved_shock_reversal=True,
+        defensive_exit_triggered=False,
+        report=ShockClassificationReport(
+            ticker="NVDA",
+            event_classification="TRANSIENT_SOCIAL_SHOCK",
+            catalyst_category="ceo_exec_scandal",
+            sentiment_score=-0.70,
+            confidence_score=0.85,
+            independent_sources_count=4,
+            fundamentals_intact=True,
+            is_contagion_or_systemic=False,
+            manipulation_risk=False,
+            rationale="PR controversy with intact AI demand.",
+        ),
+        anomaly_metrics=SocialAnomalyMetrics(symbol="NVDA", count_24h=10, news_velocity_spike=True),
+        news_count=10,
+        sources=["Reuters", "Bloomberg", "CNBC", "WSJ"],
+    )
+    rep_ok = bot.run_cycle(symbols=["NVDA"], now=now_ny, starting_equity=500.0, dry_run=False)
+    assert rep_ok.ticker_outcomes[0].approved is True
+    assert rep_ok.ticker_outcomes[0].stage_reached == "shock_execution"
+    mock_exec.submit_limit_buy.assert_called_once()
+    mock_notifier.notify_trade_executed.assert_called_once()
+
+    # 2) STRUCTURAL_IMPAIRMENT -> vetoed before Guardian / execution
+    mock_exec.submit_limit_buy.reset_mock()
+    mock_analyst.evaluate_shock.return_value = ShockEvaluationResult(
+        ticker="NVDA",
+        approved_shock_reversal=False,
+        defensive_exit_triggered=True,
+        rejection_reasons=["event_classification is STRUCTURAL_IMPAIRMENT"],
+        defensive_reasons=["Confirmed STRUCTURAL_IMPAIRMENT"],
+        report=ShockClassificationReport(
+            ticker="NVDA",
+            event_classification="STRUCTURAL_IMPAIRMENT",
+            catalyst_category="accounting_fraud_insolvency",
+            sentiment_score=-0.95,
+            confidence_score=0.95,
+            independent_sources_count=4,
+            fundamentals_intact=False,
+            is_contagion_or_systemic=False,
+            manipulation_risk=False,
+            rationale="Formal SEC accounting fraud restatement.",
+        ),
+        anomaly_metrics=SocialAnomalyMetrics(symbol="NVDA", sec_8k_structural_red_flag=True, sec_8k_items=["4.02"]),
+        news_count=10,
+        sources=["Reuters", "Bloomberg", "CNBC", "WSJ"],
+    )
+    rep_veto = bot.run_cycle(symbols=["NVDA"], now=now_ny, starting_equity=500.0, dry_run=False)
+    assert rep_veto.ticker_outcomes[0].approved is False
+    assert rep_veto.ticker_outcomes[0].status == "rejected_shock_analyst"
+    mock_exec.submit_limit_buy.assert_not_called()
+    store.close()
+
+
+def test_live_manage_open_positions_triggers_defensive_shock_exit_on_sec_8k_red_flag(
+    tmp_path: Path,
+) -> None:
+    from src.analyst import SecFilingEvent
+    from src.execution import ManagedPosition
+
+    store = TradingAuditStore(tmp_path / "defensive_shock.db")
+    now_ny = datetime(2026, 11, 18, 11, 0, tzinfo=NY_TIMEZONE)
+    opened = now_ny - timedelta(days=2)
+    store.upsert_position_state(
+        symbol="NVDA",
+        qty=1.25,
+        entry_price=120.0,
+        current_stop_price=112.0,
+        atr_14=3.0,
+        opened_at=opened,
+        highest_price=124.0,
+    )
+
+    mock_news = MagicMock()
+    mock_news.fetch_sec_8k_events.return_value = [
+        SecFilingEvent(
+            symbol="NVDA",
+            form="8-K",
+            filing_date="2026-11-18",
+            items=["4.02"],
+            is_structural_red_flag=True,
+        )
+    ]
+    mock_exec = MagicMock()
+    mock_exec.submit_limit_sell.return_value = SimpleNamespace(
+        submitted=True,
+        client_order_id="def-nvda-1",
+        broker_order_id="brk-def-1",
+        symbol="NVDA",
+        side="SELL",
+        qty=1.25,
+        limit_price=115.0,
+        stop_price=None,
+        order_type="limit",
+        status="accepted",
+        reason="Trigger B: SEC 8-K",
+    )
+    mock_pm = MagicMock()
+    mock_pm.config = SimpleNamespace(emergency_slippage_pct=0.015)
+    mock_notifier = MagicMock()
+
+    bot = TradingBotOrchestrator(
+        news_aggregator=mock_news,
+        execution_client=mock_exec,
+        position_manager=mock_pm,
+        audit_store=store,
+        notifier=mock_notifier,
+        enable_social_anomaly_sleeve=True,
+    )
+    pos = ManagedPosition(
+        symbol="NVDA",
+        qty=1.25,
+        entry_price=120.0,
+        current_stop_price=112.0,
+        atr_14=3.0,
+        opened_at=opened,
+        highest_price=124.0,
+    )
+    exits = bot._manage_open_positions(
+        open_positions=[pos],
+        now_ny=now_ny,
+        dry_run=False,
+        current_prices={"NVDA": 116.0},
+        bid_prices={"NVDA": 115.9},
+    )
+    assert len(exits) == 1
+    assert exits[0].action == "DEFENSIVE_SHOCK_EXIT"
+    assert exits[0].should_exit is True
+    mock_exec.submit_limit_sell.assert_called_once()
+    mock_pm.evaluate_and_manage.assert_not_called()
+    assert store.get_position_state("NVDA") is None
+    assert "NVDA" in bot._stop_loss_cooldowns
+    mock_notifier.notify_position_closed.assert_called_once()
+    assert mock_notifier.notify_position_closed.call_args.kwargs["action"] == "DEFENSIVE_SHOCK_EXIT"
+    store.close()

@@ -47,6 +47,7 @@ class StrategySettings:
     kelly_fraction: float = 0.25
     allow_fractional_shares: bool = False
     max_capital_budget: float = 0.0
+    enable_social_anomaly_sleeve: bool = False
     confirmation_delay_minutes: float = 2.0
     max_confirmation_delay_minutes: float = 5.0
     default_sector: str = "Technology"
@@ -228,6 +229,9 @@ def load_strategy_settings(
         ),
         max_capital_budget=float(
             raw_data.get("max_capital_budget", defaults.max_capital_budget)
+        ),
+        enable_social_anomaly_sleeve=bool(
+            raw_data.get("enable_social_anomaly_sleeve", defaults.enable_social_anomaly_sleeve)
         ),
         confirmation_delay_minutes=float(
             raw_data.get("confirmation_delay_minutes", defaults.confirmation_delay_minutes)
