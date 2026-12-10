@@ -613,7 +613,7 @@ class AnomalyBacktestEngine:
         prepared, detected, shocks_by_sym = self._prepare_symbols(market_data, sector_map)
         vix_lookup: dict[pd.Timestamp, float] = {}
         if vix_series is not None and not vix_series.empty:
-            norm_idx = _normalize_timestamp_index(vix_series.index)
+            norm_idx = pd.DatetimeIndex(_normalize_timestamp_index(vix_series.index)).normalize()
             for ts, val in zip(norm_idx, vix_series.to_numpy(dtype=np.float64)):
                 if math.isfinite(float(val)):
                     vix_lookup[ts] = float(val)

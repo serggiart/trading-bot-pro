@@ -1039,3 +1039,121 @@ def test_position_manager_partial_50_exit_idempotency_and_micro_10_guard(tmp_pat
     assert res_micro.order_result is not None
     assert res_micro.order_result.qty == pytest.approx(0.15)
     store.close()
+
+
+def test_time_window_exit_market_hours_ignores_weekends_and_after_hours(tmp_path: Path) -> None:
+    from src.execution import compute_market_hours_held
+
+    # Opened Friday 2026-12-04 10:00 ET (6.0h left in Friday session)
+    opened_fri = datetime(2026, 12, 4, 10, 0, tzinfo=NY_TIMEZONE)
+    # Checked Monday 2026-12-07 10:00 ET -> 72h calendar, but only 6.5 market hours (6.0 Fri + 0.5 Mon)!
+    mon_morning = datetime(2026, 12, 7, 10, 0, tzinfo=NY_TIMEZONE)
+
+    assert compute_market_hours_held(opened_fri, mon_morning) == pytest.approx(6.5)
+    # Calendar mode expires at 72h, but market-hours mode (130h = 20 sessions) does NOT
+    assert (
+        is_time_window_expired(
+            entry_price=100.0,
+            current_price=100.2,
+            opened_at=opened_fri,
+            now=mon_morning,
+            max_hold_hours=72.0,
+            use_market_hours=False,
+        )
+        is True
+    )
+    assert (
+        is_time_window_expired(
+            entry_price=100.0,
+            current_price=100.2,
+            opened_at=opened_fri,
+            now=mon_morning,
+            max_hold_hours=13.0,
+            use_market_hours=True,
+        )
+        is False
+    )
+
+    # Checked Tuesday 2026-12-08 10:00 ET -> 6.0 Fri + 6.5 Mon + 0.5 Tue = 13.0 market hours -> expires!
+    tue_morning = datetime(2026, 12, 8, 10, 0, tzinfo=NY_TIMEZONE)
+    assert compute_market_hours_held(opened_fri, tue_morning) == pytest.approx(13.0)
+    assert (
+        is_time_window_expired(
+            entry_price=100.0,
+            current_price=100.2,
+            opened_at=opened_fri,
+            now=tue_morning,
+            max_hold_hours=13.0,
+            use_market_hours=True,
+        )
+        is True
+    )
+
+    # PositionManager end-to-end with use_market_hours_for_time_exit=True
+    store = TradingAuditStore(db_path=tmp_path / "mkt_hours.db")
+    mock_broker = _make_mock_trading_client(order_id="mkt-time-exit-1")
+    cfg = ExecutionConfig(
+        trailing_atr_multiplier=2.5,
+        max_hold_hours=13.0,
+        use_market_hours_for_time_exit=True,
+        min_target_return_pct=0.01,
+    )
+    client = AlpacaExecutionClient(audit_store=store, trading_client=mock_broker, config=cfg)
+    pm = PositionManager(execution_client=client, audit_store=store, config=cfg)
+    pos = ManagedPosition(
+        symbol="JNJ",
+        qty=1.0,
+        entry_price=100.0,
+        current_stop_price=95.5,
+        atr_14=2.0,
+        opened_at=opened_fri,
+    )
+    res_hold = pm.evaluate_and_manage(pos, current_price=100.2, now=mon_morning)
+    assert res_hold.action == "HOLD"
+    assert res_hold.should_exit is False
+
+    res_exit = pm.evaluate_and_manage(pos, current_price=100.2, now=tue_morning)
+    assert res_exit.action == "TIME_EXIT"
+    assert res_exit.should_exit is True
+    assert "market h" in (res_exit.exit_reason or "")
+    store.close()
+
+
+def test_stale_iex_bid_floor_guard_protects_limit_sell_price(tmp_path: Path) -> None:
+    from src.execution import sanitize_exit_reference_price
+
+    # Normal liquid bid within 1.5% -> accepted
+    assert sanitize_exit_reference_price(147.61, 147.40) == pytest.approx(147.40)
+    # Exact boundary (1.5% below current_price) -> accepted
+    assert sanitize_exit_reference_price(100.0, 98.50) == pytest.approx(98.50)
+    # Stale/empty IEX stub bid (-12.86%, like SHOP $128.63 vs $147.61) -> ignored, falls back to current_price
+    assert sanitize_exit_reference_price(147.61, 128.63) == pytest.approx(147.61)
+    assert sanitize_exit_reference_price(147.61, None) == pytest.approx(147.61)
+
+    # End-to-end PositionManager trailing stop exit uses current_price instead of stale $128.63 IEX bid
+    store = TradingAuditStore(db_path=tmp_path / "stale_bid.db")
+    mock_broker = _make_mock_trading_client(order_id="safe-sell-1")
+    cfg = ExecutionConfig(exit_slippage_pct=0.003)
+    client = AlpacaExecutionClient(audit_store=store, trading_client=mock_broker, config=cfg)
+    pm = PositionManager(execution_client=client, audit_store=store, config=cfg)
+    pos = ManagedPosition(
+        symbol="SHOP",
+        qty=0.4127,
+        entry_price=147.60,
+        current_stop_price=147.60,
+        atr_14=4.0,
+        opened_at=datetime(2026, 12, 8, 10, 0, tzinfo=NY_TIMEZONE),
+        highest_price=154.50,
+    )
+    res = pm.evaluate_and_manage(
+        pos,
+        current_price=147.55,
+        bid_price=128.63,
+        now=datetime(2026, 12, 10, 10, 57, tzinfo=NY_TIMEZONE),
+    )
+    assert res.action == "TRAILING_STOP_EXIT"
+    assert res.should_exit is True
+    assert res.order_result is not None
+    # Limit sell price must be anchored to $147.55 * (1 - 0.003) = $147.11, NOT $128.24!
+    assert res.order_result.limit_price == pytest.approx(147.11, abs=0.02)
+    store.close()

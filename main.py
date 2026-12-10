@@ -407,6 +407,10 @@ class TradingBotOrchestrator:
 
                 if bid_price is None:
                     bid_price = current_price
+                else:
+                    from src.execution.position_manager import sanitize_exit_reference_price
+
+                    bid_price = sanitize_exit_reference_price(current_price, bid_price)
 
                 intraday_drop_pct = 0.0
                 intraday_rvol = 0.0
@@ -2536,6 +2540,7 @@ def _build_orchestrator_from_settings(
         partial_take_profit_pct=settings.partial_take_profit_pct,
         runner_trailing_atr_mult=settings.runner_trailing_atr_mult,
         max_hold_hours=settings.max_hold_hours,
+        use_market_hours_for_time_exit=settings.use_market_hours_for_time_exit,
         min_target_return_pct=settings.min_target_return_pct,
     )
     execution_client = AlpacaExecutionClient(audit_store=audit_store, config=exec_config)
@@ -2955,10 +2960,13 @@ def main(
             ref_price = pos.market_value / pos.shares if pos.market_value > 0 else pos.avg_price
             try:
                 q = bot.screener.market_data.get_quote(sym)
-                if q.bid_price > 0:
-                    ref_price = q.bid_price
-                elif q.price > 0:
-                    ref_price = q.price
+                from src.execution.position_manager import sanitize_exit_reference_price
+
+                anchor_price = q.price if q.price > 0 else ref_price
+                ref_price = sanitize_exit_reference_price(
+                    anchor_price,
+                    q.bid_price if q.bid_price > 0 else None,
+                )
             except Exception:
                 pass
             order_res = bot.execution_client.submit_limit_sell(

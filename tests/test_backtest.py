@@ -551,3 +551,40 @@ def test_backtest_peak_partial_exit_v2_opt3_splits_trade_and_protects_runner() -
     assert partial_trades[0].pnl > 0.0
     assert partial_trades[0].shares == pytest.approx(runner_exits[0].shares, rel=1e-3)
     assert runner_exits[0].exit_price >= partial_trades[0].entry_price * 1.005
+
+
+def test_backtest_engine_normalizes_chicago_vix_timestamps_for_same_day_veto() -> None:
+    """Ensure -06:00 Chicago ^VIX spikes veto same-day -05:00 NY equity entries (no 1-day lag)."""
+    df = _make_base_uptrend_df(n_bars=45, base_price=100.0, daily_step=0.2)
+    df.index = pd.DatetimeIndex(df.index).tz_localize("America/New_York")
+    entry_bar = 30
+    df.iloc[entry_bar, df.columns.get_loc("Volume")] = 3_000_000.0
+
+    # CBOE ^VIX series localized to America/Chicago (-06:00 -> 01:00 ET before .normalize())
+    vix_vals = [18.0] * len(df)
+    vix_vals[entry_bar] = 35.5  # Same-day VIX spike > 30 must veto bar 30 immediately
+    vix_chicago = pd.Series(
+        vix_vals,
+        index=pd.DatetimeIndex(df.index.tz_localize(None)).tz_localize("America/Chicago"),
+        name="Close",
+    )
+
+    engine = BacktestEngine(
+        guardian=RiskGuardian(GuardianConfig(max_vix=30.0)),
+        config=BacktestConfig(
+            sma_period=20,
+            ema_period=10,
+            rsi_period=14,
+            rsi_entry_max=100.0,
+            min_relative_volume=1.5,
+            max_hold_bars=5,
+        ),
+    )
+    vix_lookup = engine._build_vix_lookup(vix_chicago)
+    assert vix_lookup is not None
+    entry_dt = pd.Timestamp(df.index[entry_bar].tz_localize(None))
+    assert engine._resolve_vix(vix_lookup, entry_dt) == pytest.approx(35.5)
+
+    report = engine.run({"AAPL": df}, vix_series=vix_chicago)
+    assert report.vetoed_entries_count >= 1
+    assert all(t.entry_date != entry_dt.strftime("%Y-%m-%d") for t in report.trades)

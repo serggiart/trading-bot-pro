@@ -5,8 +5,9 @@ from __future__ import annotations
 import logging
 import math
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime, time, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from src.execution.client import AlpacaExecutionClient
 from src.execution.models import (
@@ -19,6 +20,7 @@ from src.execution.models import (
 from src.storage import TradingAuditStore
 
 logger = logging.getLogger(__name__)
+NY_TIMEZONE = ZoneInfo("America/New_York")
 _STALE_STOP_ERROR_TOKENS = ("404", "not found", "canceled", "cancelled", "expired", "filled", "replaced")
 
 
@@ -228,6 +230,74 @@ def is_flash_crash_triggered(
     return round(observed_drop, 12) >= drop_pct
 
 
+_NYSE_OPEN_TIME = time(9, 30)
+_NYSE_CLOSE_TIME = time(16, 0)
+_NYSE_EARLY_CLOSE_TIME = time(13, 0)
+
+
+def _nyse_session_close_time(day: date) -> time:
+    """Return regular 16:00 ET close or 13:00 ET on scheduled NYSE early-close days."""
+    nov_first = date(day.year, 11, 1)
+    days_to_thu = (3 - nov_first.weekday()) % 7
+    thanksgiving = nov_first + timedelta(days=days_to_thu + 21)
+    black_friday = thanksgiving + timedelta(days=1)
+    if day == black_friday:
+        return _NYSE_EARLY_CLOSE_TIME
+    if day.month == 12 and day.day == 24 and day.weekday() < 5:
+        return _NYSE_EARLY_CLOSE_TIME
+    if day.month == 7 and day.day == 3 and day.weekday() < 5:
+        return _NYSE_EARLY_CLOSE_TIME
+    return _NYSE_CLOSE_TIME
+
+
+def compute_market_hours_held(opened_at: datetime, now: datetime) -> float:
+    """Compute elapsed NYSE regular trading hours (Mon-Fri 09:30-16:00 ET) between timestamps."""
+    start_ny = ensure_ny_datetime(opened_at)
+    end_ny = ensure_ny_datetime(now)
+    if end_ny <= start_ny:
+        return 0.0
+
+    total_seconds = 0.0
+    cur_day = start_ny.date()
+    end_day = end_ny.date()
+    while cur_day <= end_day:
+        if cur_day.weekday() < 5:
+            session_open = datetime.combine(cur_day, _NYSE_OPEN_TIME, tzinfo=NY_TIMEZONE)
+            session_close = datetime.combine(
+                cur_day, _nyse_session_close_time(cur_day), tzinfo=NY_TIMEZONE
+            )
+            seg_start = max(start_ny, session_open)
+            seg_end = min(end_ny, session_close)
+            if seg_end > seg_start:
+                total_seconds += (seg_end - seg_start).total_seconds()
+        cur_day += timedelta(days=1)
+    return total_seconds / 3600.0
+
+
+def sanitize_exit_reference_price(
+    current_price: float,
+    bid_price: float | None,
+    max_bid_discount_pct: float = 0.015,
+) -> float:
+    """Guard against stale/empty IEX stub bids far below last trade price on protective exits."""
+    if current_price <= 0:
+        raise ValueError("current_price must be positive")
+    if bid_price is None or not math.isfinite(bid_price) or bid_price <= 0:
+        return float(current_price)
+    min_valid_bid = current_price * (1.0 - max_bid_discount_pct)
+    if bid_price < min_valid_bid:
+        logger.warning(
+            "Ignoring abnormally low IEX bid_price %.4f (< %.4f, %.2f%% below current_price %.4f); "
+            "using current_price as exit reference",
+            bid_price,
+            min_valid_bid,
+            ((current_price - bid_price) / current_price) * 100.0,
+            current_price,
+        )
+        return float(current_price)
+    return float(bid_price)
+
+
 def is_time_window_expired(
     entry_price: float,
     current_price: float,
@@ -235,6 +305,7 @@ def is_time_window_expired(
     now: datetime,
     max_hold_hours: float = 72.0,
     min_target_return_pct: float = 0.01,
+    use_market_hours: bool = False,
 ) -> bool:
     """Return True when a position exceeded max_hold_hours without hitting min_target_return_pct."""
     if entry_price <= 0:
@@ -246,7 +317,11 @@ def is_time_window_expired(
 
     opened_ny = ensure_ny_datetime(opened_at)
     now_ny = ensure_ny_datetime(now)
-    held_hours = (now_ny - opened_ny).total_seconds() / 3600.0
+    held_hours = (
+        compute_market_hours_held(opened_ny, now_ny)
+        if use_market_hours
+        else (now_ny - opened_ny).total_seconds() / 3600.0
+    )
     if held_hours < max_hold_hours:
         return False
 
@@ -315,7 +390,7 @@ class PositionManager:
 
         eval_now = ensure_ny_datetime(now)
         opened_ny = ensure_ny_datetime(position.opened_at)
-        reference_price = bid_price if bid_price is not None else current_price
+        reference_price = sanitize_exit_reference_price(current_price, bid_price)
         peak = (
             max(position.entry_price, current_price)
             if position.highest_price is None
@@ -652,11 +727,17 @@ class PositionManager:
             now=eval_now,
             max_hold_hours=self.config.max_hold_hours,
             min_target_return_pct=self.config.min_target_return_pct,
+            use_market_hours=self.config.use_market_hours_for_time_exit,
         ):
-            held_hours = (eval_now - opened_ny).total_seconds() / 3600.0
+            held_hours = (
+                compute_market_hours_held(opened_ny, eval_now)
+                if self.config.use_market_hours_for_time_exit
+                else (eval_now - opened_ny).total_seconds() / 3600.0
+            )
+            hours_unit = "market h" if self.config.use_market_hours_for_time_exit else "h"
             current_return = (current_price - position.entry_price) / position.entry_price
             reason = (
-                f"Time window expired after {held_hours:.2f}h with return "
+                f"Time window expired after {held_hours:.2f}{hours_unit} with return "
                 f"{current_return:.2%} < {self.config.min_target_return_pct:.2%}"
             )
             time_metadata: dict[str, Any] = {
@@ -664,6 +745,7 @@ class PositionManager:
                 "entry_price": position.entry_price,
                 "current_price": current_price,
                 "held_hours": round(held_hours, 4),
+                "use_market_hours": self.config.use_market_hours_for_time_exit,
                 "return_pct": round(current_return, 6),
                 "dry_run": dry_run,
             }

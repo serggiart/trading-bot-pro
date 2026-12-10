@@ -16,10 +16,12 @@ from src.execution.models import (
 from src.execution.position_manager import (
     PeakExhaustionResult,
     PositionManager,
+    compute_market_hours_held,
     compute_peak_exhaustion_score,
     compute_trailing_stop,
     is_flash_crash_triggered,
     is_time_window_expired,
+    sanitize_exit_reference_price,
 )
 
 __all__ = [
@@ -33,9 +35,11 @@ __all__ = [
     "calculate_limit_buy_price",
     "calculate_limit_sell_price",
     "AlpacaExecutionClient",
+    "compute_market_hours_held",
     "compute_peak_exhaustion_score",
     "compute_trailing_stop",
     "is_flash_crash_triggered",
     "is_time_window_expired",
+    "sanitize_exit_reference_price",
     "PositionManager",
 ]

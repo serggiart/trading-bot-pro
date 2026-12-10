@@ -13,3 +13,10 @@ data/candles/
 data/*.parquet
 config/strategy.local.json
 logs/
+*.egg-info/
+
+# Private research studies, calibrated sweep artifacts, and personal tax docs (IP protection)
+research/
+tests/test_research_study.py
+docs/ESTUDIO_CRECIMIENTO_Y_FISCAL_SAT.md
+docs/GUIA_FISCAL_SAT_TRADING_BOT.pdf

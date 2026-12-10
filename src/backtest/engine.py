@@ -308,11 +308,11 @@ class BacktestEngine:
         return prepared
 
     def _build_vix_lookup(self, vix_series: pd.Series | None) -> pd.Series | None:
-        """Normalize an optional VIX series to a sorted, tz-naive DatetimeIndex."""
+        """Normalize an optional VIX series to sorted midnight calendar dates (tz-naive)."""
         if vix_series is None or vix_series.empty:
             return None
         s = vix_series.copy()
-        s.index = _normalize_timestamp_index(s.index)
+        s.index = pd.DatetimeIndex(_normalize_timestamp_index(s.index)).normalize()
         s = s.sort_index()
         s = s[~s.index.duplicated(keep="last")]
         return s.astype(np.float64)

@@ -26,6 +26,7 @@ class StrategySettings:
     trailing_atr_multiplier: float = 2.0
     max_hold_bars: int = 10
     max_hold_hours: float = 72.0
+    use_market_hours_for_time_exit: bool = False
     min_target_return_pct: float = 0.01
     rsi_entry_max: float = 60.0
     min_relative_volume: float = 1.2
@@ -171,6 +172,9 @@ def load_strategy_settings(
         ),
         max_hold_bars=int(raw_data.get("max_hold_bars", defaults.max_hold_bars)),
         max_hold_hours=float(raw_data.get("max_hold_hours", defaults.max_hold_hours)),
+        use_market_hours_for_time_exit=bool(
+            raw_data.get("use_market_hours_for_time_exit", defaults.use_market_hours_for_time_exit)
+        ),
         min_target_return_pct=float(
             raw_data.get("min_target_return_pct", defaults.min_target_return_pct)
         ),

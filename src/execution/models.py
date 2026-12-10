@@ -40,6 +40,7 @@ class ExecutionConfig:
     partial_take_profit_pct: float = 0.0
     runner_trailing_atr_mult: float = 0.0
     max_hold_hours: float = 72.0
+    use_market_hours_for_time_exit: bool = False
     min_target_return_pct: float = 0.01
     flash_crash_window_minutes: float = 5.0
     flash_crash_drop_pct: float = 0.03
