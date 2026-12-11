@@ -1,25 +1,25 @@
 # Trading Bot Pro
 
-Framework local-first de inversión algorítmica en Python diseñado bajo separación estricta entre **análisis probabilístico** y **control determinístico de riesgo**.
+Local-first algorithmic trading framework in Python built around a strict separation between **probabilistic analysis** and **deterministic risk control**.
 
-## Arquitectura Esencial
+## Core Architecture
 
-El flujo de decisión opera en 5 etapas secuenciales (cualquier rechazo aborta la orden):
+Every trade candidate passes through a 5-stage sequential decision funnel (a rejection at any stage aborts execution):
 
-1. **Universo (`src/universe/`):** Selección de activos por liquidez, salud financiera y tendencia.
-2. **Analista IA (`src/analyst/`):** Evaluación de noticias multi-fuente con salidas estructuradas (`Pydantic`).
-3. **Guardián de Riesgo (`src/guardian/`):** Reglas matemáticas determinísticas con derecho de veto absoluto (volatilidad, correlación, calendario económico y *circuit breaker* diario).
-4. **Asignación de Capital (`src/guardian/sizing.py`):** Dimensionamiento dinámico por volatilidad y topes de exposición.
-5. **Ejecución y Salidas (`src/execution/`):** Órdenes `Limit` únicamente, gestión de stops dinámicos, salidas por tiempo y notificaciones.
+1. **Universe (`src/universe/`):** Asset selection based on liquidity, financial health, and trend filters.
+2. **AI Analyst (`src/analyst/`):** Multi-source news evaluation with typed structured outputs (`Pydantic`).
+3. **Risk Guardian (`src/guardian/`):** Pure deterministic mathematical rules with absolute veto power (volatility, correlation, economic calendar, and daily circuit breaker).
+4. **Capital Allocation (`src/guardian/sizing.py`):** Volatility-based position sizing and exposure caps.
+5. **Execution & Exits (`src/execution/`):** `Limit`-only order routing, dynamic stop management, time-window exits, and notifications.
 
-## Stack Tecnológico
+## Tech Stack
 
-- **Lenguaje:** Python `>= 3.11` (`.venv`), zona horaria `America/New_York`.
-- **Bróker y Datos:** Alpaca Markets (`alpaca-py`, Paper/Live), `yfinance`, FMP, Finnhub y fuentes públicas.
-- **IA y Validación:** `google-genai` + `Pydantic`.
-- **Persistencia y Despliegue:** `SQLite`, `Parquet` (`pyarrow`) y `Docker`.
+- **Runtime:** Python `>= 3.11` (`.venv`), `America/New_York` market timezone.
+- **Broker & Market Data:** Alpaca Markets (`alpaca-py`, Paper/Live), `yfinance`, FMP, Finnhub, and public feeds.
+- **AI & Validation:** `google-genai` + `Pydantic`.
+- **Storage & Deployment:** `SQLite`, `Parquet` (`pyarrow`), and `Docker`.
 
-## Inicio Rápido
+## Quick Start
 
 ```zsh
 python3 -m venv .venv
@@ -29,19 +29,19 @@ cp .env.example .env
 cp config/strategy.example.json config/strategy.local.json
 ```
 
-### Pruebas y Ejecución
+### Testing & Execution
 ```zsh
-# Ejecutar suite de pruebas
+# Run test suite
 .venv/bin/pytest
 
-# Simulación de un ciclo sin enviar órdenes
+# Run a single dry-run cycle without submitting orders
 .venv/bin/python main.py --dry-run --sync-account --ignore-market-hours
 
-# Operación continua en horario de mercado
+# Run continuously during market hours
 .venv/bin/python -u main.py --loop --interval-seconds 300 --sync-account
 ```
 
-## Seguridad
-- Credenciales (`.env`), bases de datos (`data/`), configuración privada (`config/strategy.local.json`) y documentación interna (`docs/`) están excluidos del repositorio.
+## Security
+- Credentials (`.env`), runtime databases (`data/`), private configuration (`config/strategy.local.json`), and internal documentation (`docs/`) are excluded from version control.
 
-> **Aviso:** Proyecto de ingeniería e investigación algorítmica; no constituye asesoría financiera ni fiscal.
+> **Disclaimer:** Engineering and algorithmic research framework; not financial, investment, or tax advice.
