@@ -1571,3 +1571,134 @@ def test_live_manage_open_positions_triggers_defensive_shock_exit_on_sec_8k_red_
     mock_notifier.notify_position_closed.assert_called_once()
     assert mock_notifier.notify_position_closed.call_args.kwargs["action"] == "DEFENSIVE_SHOCK_EXIT"
     store.close()
+
+
+def test_pre_close_trim_50_runs_once_per_day_and_guards_10_dollar_dust(tmp_path: Path) -> None:
+    from unittest.mock import MagicMock
+    from src.execution import ExecutionOrderResult, ManagedPosition
+
+    store = TradingAuditStore(tmp_path / "preclose_dedup.db")
+    opened = datetime(2026, 12, 10, 12, 0, tzinfo=NY_TIMEZONE)
+    t_1551 = datetime(2026, 12, 14, 15, 51, tzinfo=NY_TIMEZONE)
+    t_1557 = datetime(2026, 12, 14, 15, 57, tzinfo=NY_TIMEZONE)
+
+    mock_news = MagicMock()
+    mock_news.fetch_sec_8k_events.return_value = []
+    mock_exec = MagicMock()
+    mock_exec.submit_limit_sell.return_value = ExecutionOrderResult(
+        submitted=True,
+        client_order_id="trim-meta-1",
+        broker_order_id="brk-trim-1",
+        symbol="META",
+        side="SELL",
+        qty=0.0465,
+        limit_price=650.0,
+        stop_price=None,
+        status="filled",
+    )
+    mock_pm = MagicMock()
+    mock_pm.config = SimpleNamespace(emergency_slippage_pct=0.015)
+    mock_analyst = MagicMock()
+    mock_analyst.evaluate_shock.return_value = SimpleNamespace(
+        anomaly_metrics=SimpleNamespace(news_velocity_spike=True),
+        report=SimpleNamespace(
+            sentiment_score=-0.55,
+            event_classification="TRANSIENT_SOCIAL_SHOCK",
+            confidence_score=0.82,
+            independent_sources_count=4,
+        ),
+    )
+
+    bot = TradingBotOrchestrator(
+        news_aggregator=mock_news,
+        analyst=mock_analyst,
+        execution_client=mock_exec,
+        position_manager=mock_pm,
+        audit_store=store,
+        notifier=MagicMock(),
+        enable_social_anomaly_sleeve=True,
+    )
+    pos = ManagedPosition(
+        symbol="META",
+        qty=0.093,
+        entry_price=650.37,
+        current_stop_price=615.0,
+        atr_14=15.0,
+        opened_at=opened,
+        highest_price=686.95,
+    )
+
+    # First call at 15:51 ET with -3.7% intraday drop -> trims 50% once
+    res1 = bot._evaluate_defensive_shock_for_position(
+        position=pos,
+        current_price=661.0,
+        bid_price=661.0,
+        now_ny=t_1551,
+        dry_run=False,
+        intraday_drop_pct=-0.037,
+        intraday_rvol=1.2,
+    )
+    assert res1 is not None
+    assert res1.action == "DEFENSIVE_SHOCK_EXIT"
+    assert mock_exec.submit_limit_sell.call_count == 1
+    assert pos.qty == pytest.approx(0.0465)
+
+    # Second call 6 minutes later (15:57 ET) on same day -> deduped, must NOT double-trim!
+    res2 = bot._evaluate_defensive_shock_for_position(
+        position=pos,
+        current_price=658.0,
+        bid_price=658.0,
+        now_ny=t_1557,
+        dry_run=False,
+        intraday_drop_pct=-0.041,
+        intraday_rvol=1.2,
+    )
+    assert res2 is None
+    assert mock_exec.submit_limit_sell.call_count == 1
+    store.close()
+
+
+def test_max_capital_budget_uses_strictly_intraday_pl_for_circuit_breaker(tmp_path: Path) -> None:
+    from unittest.mock import MagicMock
+    from src.execution import AccountSnapshot
+    from src.guardian import PortfolioPosition
+
+    store = TradingAuditStore(tmp_path / "intraday_cb.db")
+    now_ny = datetime(2026, 12, 14, 11, 0, tzinfo=NY_TIMEZONE)
+
+    # Multi-day position is down -$20 (-4% cumulative), but UP +$1.50 today intraday
+    pos = PortfolioPosition(
+        symbol="AMZN",
+        sector="Consumer Discretionary",
+        market_value=480.0,
+        shares=2.0,
+        avg_price=250.0,
+        unrealized_intraday_pl=1.50,
+    )
+    mock_exec = MagicMock()
+    mock_exec.get_account_snapshot.return_value = AccountSnapshot(
+        equity=100_000.0,
+        last_equity=100_000.0,
+        cash=99_500.0,
+        buying_power=199_000.0,
+        daily_pnl=0.0,
+    )
+    mock_exec.get_open_positions.return_value = [pos]
+
+    bot = TradingBotOrchestrator(
+        execution_client=mock_exec,
+        audit_store=store,
+        max_capital_budget=500.0,
+    )
+    eq, pnl, positions, cash = bot._sync_broker_account_state(
+        starting_equity=100_000.0,
+        daily_pnl=0.0,
+        portfolio_positions=(),
+        now_ny=now_ny,
+    )
+    assert eq == pytest.approx(500.0)
+    # Daily PnL for Circuit Breaker must be strictly intraday (+$1.50), NOT -$20 cumulative!
+    assert pnl == pytest.approx(1.50)
+    assert len(positions) == 1
+    assert cash == pytest.approx(0.0)
+    store.close()

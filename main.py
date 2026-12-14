@@ -317,6 +317,7 @@ class TradingBotOrchestrator:
         self.enable_social_anomaly_sleeve = bool(enable_social_anomaly_sleeve)
         self.stop_reentry_cooldown_hours: float = 24.0
         self._stop_loss_cooldowns: dict[str, datetime] = {}
+        self._pre_close_trims_done: set[tuple[str, str]] = set()
         self.ai_cache_ttl_minutes: float = 60.0
         self._ai_signal_cache: dict[str, tuple[datetime, AnalystEvaluationResult]] = {}
 
@@ -576,7 +577,11 @@ class TradingBotOrchestrator:
         )
         is_severe_drop = intraday_drop_pct <= -drop_threshold and intraday_rvol >= 3.0
         is_fractional = abs(float(position.qty) - round(float(position.qty))) > 1e-6
-        is_pre_close_frac = is_fractional and now_ny.time() >= time(15, 50)
+        is_pre_close_frac = (
+            is_fractional
+            and now_ny.time() >= time(15, 50)
+            and (now_ny.strftime("%Y-%m-%d"), symbol) not in self._pre_close_trims_done
+        )
 
         news_velocity_spike = False
         sentiment_score: float | None = None
@@ -644,6 +649,16 @@ class TradingBotOrchestrator:
                         partial_take_profit_done=position.partial_take_profit_done,
                     )
             return None
+
+        if decision.action == "PRE_CLOSE_TRIM_50":
+            trim_key = (now_ny.strftime("%Y-%m-%d"), symbol)
+            if trim_key in self._pre_close_trims_done:
+                return None
+            proposed_sell = round(float(position.qty) * 0.50, 4)
+            proposed_rem = round(float(position.qty) - proposed_sell, 4)
+            if proposed_sell * bid_price < 10.0 or proposed_rem * bid_price < 10.0:
+                return None
+            self._pre_close_trims_done.add(trim_key)
 
         sell_qty = (
             round(float(position.qty) * 0.50, 4)
@@ -1509,6 +1524,8 @@ class TradingBotOrchestrator:
                         market_value=pos.market_value,
                         shares=pos.shares,
                         avg_price=pos.avg_price,
+                        is_shock_position=bool(getattr(pos, "is_shock_position", False)),
+                        unrealized_intraday_pl=getattr(pos, "unrealized_intraday_pl", None),
                     )
                     for pos in synced_positions
                 ]
@@ -1528,9 +1545,16 @@ class TradingBotOrchestrator:
                     resolved_equity = budget
             else:
                 today_realized = self._compute_today_realized_pnl(now_ny=now_ny)
-                unrealized_pnl = open_mkt_val - open_cost
+                has_intraday = any(
+                    pos.unrealized_intraday_pl is not None for pos in resolved_positions
+                )
+                unrealized_for_cb = (
+                    sum(pos.unrealized_intraday_pl or 0.0 for pos in resolved_positions)
+                    if has_intraday
+                    else (open_mkt_val - open_cost)
+                )
                 budget_cash = max(0.0, budget + today_realized - open_cost)
-                resolved_pnl = unrealized_pnl + today_realized
+                resolved_pnl = unrealized_for_cb + today_realized
                 if broker_equity > budget:
                     resolved_equity = budget
             available_cash = (

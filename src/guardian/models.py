@@ -95,6 +95,7 @@ class PortfolioPosition:
     shares: float = 0.0
     avg_price: float = 0.0
     is_shock_position: bool = False
+    unrealized_intraday_pl: float | None = None
 
     @property
     def effective_market_value(self) -> float:

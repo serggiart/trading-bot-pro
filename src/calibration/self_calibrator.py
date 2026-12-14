@@ -158,9 +158,16 @@ class StrategySelfCalibrator:
             max_ema_extension_atr=settings.max_ema_extension_atr or 1.2,
             breakeven_trigger_pct=settings.breakeven_trigger_pct or 0.06,
             peak_activation_pct=settings.peak_activation_pct or 0.06,
+            peak_activation_atr_mult=settings.peak_activation_atr_mult,
+            peak_pullback_pct=settings.peak_pullback_pct,
+            peak_pullback_atr_mult=settings.peak_pullback_atr_mult,
             peak_rsi_threshold=settings.peak_rsi_threshold or 68.0,
+            peak_score_threshold=settings.peak_score_threshold,
+            partial_take_profit_pct=settings.partial_take_profit_pct,
+            runner_trailing_atr_mult=settings.runner_trailing_atr_mult,
             allow_fractional_shares=settings.allow_fractional_shares,
         )
+        ticker_guardian = self._guardian_for_settings(settings)
 
         scores: list[TickerCalibrationScore] = []
         for sym in symbols:
@@ -168,7 +175,7 @@ class StrategySelfCalibrator:
             if df is None or df.empty:
                 continue
             m = (
-                BacktestEngine(guardian=RiskGuardian(), config=base_cfg)
+                BacktestEngine(guardian=ticker_guardian, config=base_cfg)
                 .run({sym: df}, vix_series=vix_series, sector_map=settings.sector_map)
                 .metrics
             )

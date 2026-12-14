@@ -758,6 +758,12 @@ class AlpacaExecutionClient:
                 symbol,
                 str(getattr(pos, "sector", "") or default_sector),
             )
+            raw_intraday_pl = getattr(pos, "unrealized_intraday_pl", None)
+            intraday_pl = (
+                _to_float(raw_intraday_pl, default=0.0)
+                if raw_intraday_pl is not None
+                else None
+            )
             positions.append(
                 PortfolioPosition(
                     symbol=symbol,
@@ -765,6 +771,7 @@ class AlpacaExecutionClient:
                     market_value=market_value,
                     shares=shares,
                     avg_price=avg_price,
+                    unrealized_intraday_pl=intraday_pl,
                 )
             )
         return positions
