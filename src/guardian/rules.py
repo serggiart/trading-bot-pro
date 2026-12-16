@@ -8,6 +8,7 @@ from typing import Any, Iterable, Mapping, Sequence
 
 from src.guardian.models import (
     DefensiveExitDecision,
+    GuardianConfig,
     RuleResult,
     ShockContext,
     normalize_to_ny,
@@ -595,3 +596,50 @@ def check_defensive_shock_exit(
         triggered=False,
         reason="No defensive shock exit trigger active",
     )
+
+
+def compute_macro_regime_scale(
+    vix: float,
+    spy_above_sma200: bool | None,
+    config: GuardianConfig,
+) -> tuple[float, float | None, str]:
+    """Compute deterministic position-size scale factor and bear-market portfolio cap.
+
+    - VIX <= vix_scale_mid_threshold (20): 1.00x
+    - vix_scale_mid_threshold < VIX <= vix_scale_high_threshold (20-25): 0.65x
+    - vix_scale_high_threshold < VIX <= max_vix (25-30): 0.40x
+    - SPY < SMA_200 (spy_above_sma200 is False): caps total portfolio exposure to bear_market_max_exposure_pct (35%).
+    """
+    if not config.enable_macro_regime_scaling:
+        return 1.0, None, "Macro regime scaling disabled"
+
+    if not _is_finite(vix) or vix < 0.0:
+        vix_scale = config.vix_scale_high_factor
+        vix_desc = f"Invalid VIX ({vix}); conservative {vix_scale:.2f}x sizing"
+    elif vix > config.vix_scale_high_threshold:
+        vix_scale = config.vix_scale_high_factor
+        vix_desc = (
+            f"Elevated VIX {vix:.2f} > {config.vix_scale_high_threshold:.1f} -> "
+            f"{vix_scale:.2f}x position scale"
+        )
+    elif vix > config.vix_scale_mid_threshold:
+        vix_scale = config.vix_scale_mid_factor
+        vix_desc = (
+            f"Moderate VIX {vix:.2f} > {config.vix_scale_mid_threshold:.1f} -> "
+            f"{vix_scale:.2f}x position scale"
+        )
+    else:
+        vix_scale = 1.0
+        vix_desc = f"Calm VIX {vix:.2f} <= {config.vix_scale_mid_threshold:.1f} -> 1.00x position scale"
+
+    if spy_above_sma200 is False:
+        max_total_exp: float | None = config.bear_market_max_exposure_pct
+        spy_desc = f"SPY < SMA_200 bear cap ({max_total_exp:.0%} max portfolio exposure)"
+    elif spy_above_sma200 is True:
+        max_total_exp = None
+        spy_desc = "SPY > SMA_200 bull regime"
+    else:
+        max_total_exp = None
+        spy_desc = "SPY regime unavailable (no bear cap)"
+
+    return vix_scale, max_total_exp, f"{vix_desc}; {spy_desc}"

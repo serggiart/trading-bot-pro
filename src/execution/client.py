@@ -1205,3 +1205,41 @@ class AlpacaExecutionClient:
                 self.audit_store.delete_position_state(stale_symbol)
 
         return reconciled
+
+    def get_open_buy_orders(self) -> tuple[set[str], float]:
+        """Return (symbols_with_open_buy_orders, total_reserved_buy_notional) from the broker."""
+        get_orders_fn = getattr(self.trading_client, "get_orders", None)
+        if not callable(get_orders_fn):
+            return set(), 0.0
+        try:
+            open_orders = (
+                get_orders_fn(
+                    filter=GetOrdersRequest(status=QueryOrderStatus.OPEN, limit=100)
+                )
+                or []
+            )
+        except Exception:
+            return set(), 0.0
+
+        open_buy_symbols: set[str] = set()
+        reserved_notional = 0.0
+        for order in open_orders:
+            side_raw = getattr(order, "side", "")
+            side_val = str(getattr(side_raw, "value", side_raw)).strip().lower()
+            if side_val != "buy":
+                continue
+            sym = str(getattr(order, "symbol", "") or "").strip().upper()
+            if not sym:
+                continue
+            open_buy_symbols.add(sym)
+            qty = _to_float(getattr(order, "qty", None), default=0.0)
+            filled_qty = _to_float(getattr(order, "filled_qty", None), default=0.0)
+            remaining_qty = max(0.0, qty - filled_qty)
+            limit_price = _to_float(getattr(order, "limit_price", None), default=0.0)
+            if remaining_qty > 0.0 and limit_price > 0.0:
+                reserved_notional += remaining_qty * limit_price
+            else:
+                reserved_notional += max(
+                    0.0, _to_float(getattr(order, "notional", None), default=0.0)
+                )
+        return open_buy_symbols, round(reserved_notional, 2)

@@ -16,6 +16,7 @@ from src.guardian.rules import (
     check_sector_correlation,
     check_shock_reversal_entry,
     check_vix_regime,
+    compute_macro_regime_scale,
 )
 from src.guardian.sizing import calculate_atr_position_size, calculate_fractional_kelly
 
@@ -172,18 +173,93 @@ class RiskGuardian:
                 custom_stop_distance=custom_stop_dist,
             )
         else:
+            size_scale = 1.0
+            effective_avail = context.available_capital
+            if self.config.enable_macro_regime_scaling:
+                size_scale, max_total_exp, macro_reason = compute_macro_regime_scale(
+                    vix=context.vix,
+                    spy_above_sma200=context.spy_above_sma200,
+                    config=self.config,
+                )
+                if max_total_exp is not None:
+                    total_portfolio_value = sum(
+                        pos.effective_market_value for pos in context.portfolio_positions
+                    )
+                    remaining_bear_budget = max(
+                        0.0, capital * max_total_exp - total_portfolio_value
+                    )
+                    if remaining_bear_budget <= 0.0:
+                        bear_veto = (
+                            f"Bear macro regime (SPY < SMA_200): portfolio exposure "
+                            f"{(total_portfolio_value / capital) if capital > 0.0 else 0.0:.1%} "
+                            f"reached cap {max_total_exp:.0%}"
+                        )
+                        rule_results.append(
+                            RuleResult(
+                                rule_name="macro_regime",
+                                passed=False,
+                                reason=bear_veto,
+                                details={
+                                    "size_scale": size_scale,
+                                    "max_total_exposure_pct": max_total_exp,
+                                    "total_portfolio_value": total_portfolio_value,
+                                    "remaining_bear_budget": 0.0,
+                                },
+                            )
+                        )
+                        return GuardianDecision(
+                            approved=False,
+                            symbol=symbol,
+                            timestamp=now_ny,
+                            rule_results=rule_results,
+                            veto_reasons=[bear_veto],
+                            recommended_shares=0,
+                            position_size=None,
+                        )
+                    effective_avail = (
+                        min(effective_avail, remaining_bear_budget)
+                        if effective_avail is not None
+                        else remaining_bear_budget
+                    )
+                    rule_results.append(
+                        RuleResult(
+                            rule_name="macro_regime",
+                            passed=True,
+                            reason=macro_reason,
+                            details={
+                                "size_scale": size_scale,
+                                "max_total_exposure_pct": max_total_exp,
+                                "remaining_bear_budget": remaining_bear_budget,
+                            },
+                        )
+                    )
+                else:
+                    rule_results.append(
+                        RuleResult(
+                            rule_name="macro_regime",
+                            passed=True,
+                            reason=macro_reason,
+                            details={
+                                "size_scale": size_scale,
+                                "max_total_exposure_pct": None,
+                            },
+                        )
+                    )
+            scaled_kelly = (
+                kelly_cap_pct * size_scale if kelly_cap_pct is not None else None
+            )
             position_size = calculate_atr_position_size(
                 capital=capital,
-                risk_per_trade=self.config.risk_per_trade_pct,
+                risk_per_trade=self.config.risk_per_trade_pct * size_scale,
                 entry_price=candidate.entry_price,
                 atr=candidate.atr,
                 atr_multiplier=self.config.atr_multiplier,
-                max_asset_exposure_pct=self.config.max_asset_exposure_pct,
+                max_asset_exposure_pct=self.config.max_asset_exposure_pct * size_scale,
                 max_sector_exposure_pct=self.config.max_sector_exposure_pct,
                 current_sector_exposure_pct=current_sector_exposure_pct,
-                kelly_cap_pct=kelly_cap_pct,
+                kelly_cap_pct=scaled_kelly,
                 max_stop_loss_pct=self.config.max_stop_loss_pct,
-                available_capital=context.available_capital,
+                available_capital=effective_avail,
             )
 
         if position_size.shares <= 0:

@@ -1702,3 +1702,268 @@ def test_max_capital_budget_uses_strictly_intraday_pl_for_circuit_breaker(tmp_pa
     assert len(positions) == 1
     assert cash == pytest.approx(0.0)
     store.close()
+
+
+def test_cooldown_persists_across_orchestrator_restart(tmp_path: Path) -> None:
+    from main import TradingBotOrchestrator
+
+    now_ny = datetime(2026, 12, 16, 11, 0, tzinfo=NY_TIMEZONE)
+    db_path = tmp_path / "restart_cooldown.db"
+    store1 = TradingAuditStore(db_path)
+    bot1 = TradingBotOrchestrator(audit_store=store1)
+    expires = bot1._record_stop_cooldown("NVDA", now_ny=now_ny, reason="TRAILING_STOP_EXIT")
+    assert expires == now_ny + timedelta(hours=24)
+    store1.close()
+
+    # Simulate process restart with fresh TradingAuditStore + TradingBotOrchestrator
+    store2 = TradingAuditStore(db_path)
+    bot2 = TradingBotOrchestrator(audit_store=store2)
+    assert "NVDA" in bot2._stop_loss_cooldowns
+    assert bot2._stop_loss_cooldowns["NVDA"] == expires
+    store2.close()
+
+
+def test_ai_signal_cache_invalidates_on_breaking_news_and_persists_across_restart(
+    tmp_path: Path,
+) -> None:
+    from main import TradingBotOrchestrator
+    from src.analyst.models import AnalystEvaluationResult, AnalystReport, NewsItem
+
+    now_ny = datetime(2026, 12, 16, 11, 0, tzinfo=NY_TIMEZONE)
+    db_path = tmp_path / "ai_cache_restart.db"
+    store = TradingAuditStore(db_path)
+
+    screening = SimpleNamespace(
+        symbol="AAPL",
+        passed=True,
+        quote=SimpleNamespace(
+            symbol="AAPL",
+            price=200.0,
+            bid_price=199.95,
+            ask_price=200.05,
+            bid_size=100,
+            ask_size=100,
+            spread_pct=0.0005,
+            daily_volume=50_000_000,
+            timestamp=now_ny,
+        ),
+        indicators=SimpleNamespace(
+            symbol="AAPL",
+            current_price=200.0,
+            sma_200=180.0,
+            atr_14=3.0,
+            rsi_14=50.0,
+            ema_20=199.0,
+            vix=16.0,
+            current_volume=25_000_000.0,
+            avg_volume_20d=20_000_000.0,
+        ),
+        fundamentals=None,
+        rejection_reasons=[],
+    )
+
+    base_news = [
+        NewsItem(
+            headline="Apple launches new MacBook lineup",
+            summary="Strong demand expected.",
+            source="Reuters",
+            published_at=now_ny - timedelta(minutes=20),
+            provider="finnhub",
+        ),
+        NewsItem(
+            headline="Analysts raise AAPL target",
+            summary="Services growth beats estimates.",
+            source="Bloomberg",
+            published_at=now_ny - timedelta(minutes=15),
+            provider="alpaca",
+        ),
+        NewsItem(
+            headline="Apple supply chain checks positive",
+            summary="Orders up QoQ.",
+            source="CNBC",
+            published_at=now_ny - timedelta(minutes=10),
+            provider="google_rss",
+        ),
+    ]
+    eval_result = AnalystEvaluationResult(
+        ticker="AAPL",
+        approved=False,
+        rejection_reasons=["confidence 0.65 < 0.70"],
+        report=AnalystReport(
+            ticker="AAPL",
+            sentiment_score=0.25,
+            confidence_score=0.65,
+            independent_sources_count=3,
+            volume_confirmed=True,
+            manipulation_risk=False,
+            rationale="Moderate sentiment.",
+        ),
+        relative_volume=1.25,
+        news_count=3,
+        sources=["Reuters", "Bloomberg", "CNBC"],
+    )
+
+    mock_news = MagicMock()
+    mock_news.fetch_news.return_value = list(base_news)
+    mock_analyst = MagicMock()
+    mock_analyst.config = SimpleNamespace(min_independent_sources=3, min_relative_volume=1.0)
+    mock_analyst.evaluate.return_value = eval_result
+
+    bot1 = TradingBotOrchestrator(
+        audit_store=store,
+        news_aggregator=mock_news,
+        analyst=mock_analyst,
+        skip_ai_on_prefilter_fail=True,
+    )
+    out1 = bot1._process_symbol(
+        symbol="AAPL",
+        now_ny=now_ny,
+        shared_vix=16.0,
+        dry_run=True,
+        portfolio_positions=(),
+        correlation_matrix={},
+        starting_equity=500.0,
+        daily_pnl=0.0,
+        fed_dates=(),
+        current_prices={"AAPL": 200.0},
+        current_volumes={"AAPL": 25_000_000.0},
+        avg_volumes_20d={"AAPL": 20_000_000.0},
+        pre_screened=screening,
+    )
+    assert out1.status == "rejected_analyst"
+    assert mock_analyst.evaluate.call_count == 1
+
+    # Fresh orchestrator (simulating restart) with SAME news -> hits SQLite cache (0 new LLM calls)
+    bot2 = TradingBotOrchestrator(
+        audit_store=store,
+        news_aggregator=mock_news,
+        analyst=mock_analyst,
+        skip_ai_on_prefilter_fail=True,
+    )
+    out2 = bot2._process_symbol(
+        symbol="AAPL",
+        now_ny=now_ny + timedelta(minutes=10),
+        shared_vix=16.0,
+        dry_run=True,
+        portfolio_positions=(),
+        correlation_matrix={},
+        starting_equity=500.0,
+        daily_pnl=0.0,
+        fed_dates=(),
+        current_prices={"AAPL": 200.0},
+        current_volumes={"AAPL": 25_000_000.0},
+        avg_volumes_20d={"AAPL": 20_000_000.0},
+        pre_screened=screening,
+    )
+    assert out2.status == "rejected_analyst"
+    assert mock_analyst.evaluate.call_count == 1
+
+    # Breaking news arrives -> fingerprint changes -> cache invalidated -> calls LLM again
+    mock_news.fetch_news.return_value = list(base_news) + [
+        NewsItem(
+            headline="BREAKING: Apple announces surprise $100B buyback",
+            summary="Board authorizes expanded repurchase.",
+            source="WSJ",
+            published_at=now_ny + timedelta(minutes=12),
+            provider="finnhub",
+        )
+    ]
+    bot2._process_symbol(
+        symbol="AAPL",
+        now_ny=now_ny + timedelta(minutes=15),
+        shared_vix=16.0,
+        dry_run=True,
+        portfolio_positions=(),
+        correlation_matrix={},
+        starting_equity=500.0,
+        daily_pnl=0.0,
+        fed_dates=(),
+        current_prices={"AAPL": 200.0},
+        current_volumes={"AAPL": 25_000_000.0},
+        avg_volumes_20d={"AAPL": 20_000_000.0},
+        pre_screened=screening,
+    )
+    assert mock_analyst.evaluate.call_count == 2
+    store.close()
+
+
+def test_open_buy_orders_reconciliation_prevents_duplicates_and_reserves_cash(
+    tmp_path: Path,
+) -> None:
+    from main import TradingBotOrchestrator
+    from src.execution import AlpacaExecutionClient
+
+    fake_trading = MagicMock()
+    fake_trading.get_orders.return_value = [
+        SimpleNamespace(
+            symbol="NVDA",
+            side=SimpleNamespace(value="buy"),
+            qty="2.0",
+            filled_qty="0.5",
+            limit_price="120.0",
+        ),
+        SimpleNamespace(
+            symbol="META",
+            side=SimpleNamespace(value="sell"),
+            qty="1.0",
+            filled_qty="0.0",
+            limit_price="600.0",
+        ),
+    ]
+    exec_client = AlpacaExecutionClient(
+        trading_client=fake_trading,
+        audit_store=TradingAuditStore(tmp_path / "open_buys.db"),
+    )
+    open_syms, reserved = exec_client.get_open_buy_orders()
+    assert open_syms == {"NVDA"}
+    assert reserved == pytest.approx(180.0)  # (2.0 - 0.5) * 120.0
+
+    # Verify orchestrator skips NVDA and reserves $180 from available cash
+    now_ny = datetime(2026, 12, 16, 11, 0, tzinfo=NY_TIMEZONE)
+    mock_exec = MagicMock()
+    mock_exec.get_open_buy_orders.return_value = ({"NVDA"}, 180.0)
+    mock_exec.get_open_positions.return_value = []
+    mock_exec.reconcile_managed_positions.return_value = []
+    mock_exec.last_broker_closed_positions = []
+    mock_exec.get_account_snapshot.return_value = SimpleNamespace(
+        equity=500.0,
+        last_equity=500.0,
+        cash=190.0,
+        buying_power=190.0,
+        daily_pnl=0.0,
+    )
+    mock_screener = MagicMock()
+    bot = TradingBotOrchestrator(
+        screener=mock_screener,
+        execution_client=mock_exec,
+        audit_store=TradingAuditStore(tmp_path / "open_buys_orch.db"),
+        allow_fractional_shares=True,
+    )
+    # With $190 cash and $180 reserved -> $10 left (< $15 min_cash) -> skips entire cycle
+    report_low = bot.run_cycle(
+        symbols=["NVDA", "AAPL"],
+        now=now_ny,
+        dry_run=True,
+        sync_account=True,
+        enforce_market_hours=False,
+    )
+    assert all(o.status == "skipped_insufficient_cash" for o in report_low.ticker_outcomes)
+
+    # With $400 cash and $180 reserved -> $220 left -> NVDA skipped as OPEN BUY order
+    mock_exec.get_account_snapshot.return_value = SimpleNamespace(
+        equity=500.0,
+        last_equity=500.0,
+        cash=400.0,
+        buying_power=400.0,
+        daily_pnl=0.0,
+    )
+    report_ok = bot.run_cycle(
+        symbols=["NVDA"],
+        now=now_ny,
+        dry_run=True,
+        sync_account=True,
+        enforce_market_hours=False,
+    )
+    assert len(report_ok.ticker_outcomes) == 1
+    assert report_ok.ticker_outcomes[0].status == "skipped_open_buy_order"
+    mock_screener.screen_symbol.assert_not_called()

@@ -41,6 +41,24 @@ class GuardianConfig:
     shock_risk_per_trade_pct: float = 0.0075
     shock_max_stop_loss_pct: float = 0.08
     shock_max_positions: int = 1
+    enable_macro_regime_scaling: bool = False
+    vix_scale_mid_threshold: float = 20.0
+    vix_scale_mid_factor: float = 0.65
+    vix_scale_high_threshold: float = 25.0
+    vix_scale_high_factor: float = 0.40
+    bear_market_max_exposure_pct: float = 0.35
+
+    def __post_init__(self) -> None:
+        if self.vix_scale_mid_threshold < 0.0:
+            raise ValueError("vix_scale_mid_threshold must be non-negative")
+        if self.vix_scale_high_threshold <= self.vix_scale_mid_threshold:
+            raise ValueError("vix_scale_high_threshold must be > vix_scale_mid_threshold")
+        if not (0.0 < self.vix_scale_high_factor <= self.vix_scale_mid_factor <= 1.0):
+            raise ValueError(
+                "VIX scale factors must satisfy 0 < vix_scale_high_factor <= vix_scale_mid_factor <= 1"
+            )
+        if not (0.0 < self.bear_market_max_exposure_pct <= 1.0):
+            raise ValueError("bear_market_max_exposure_pct must be in (0, 1]")
 
 
 TradeMode = Literal["normal", "shock_reversal"]
@@ -138,6 +156,7 @@ class MarketContext:
     )
     fed_dates: Sequence[datetime] = ()
     earnings_dates: Sequence[datetime] = ()
+    spy_above_sma200: bool | None = None
 
     def __post_init__(self) -> None:
         self.now = normalize_to_ny(self.now)

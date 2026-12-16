@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import inspect
 import logging
 import math
@@ -317,9 +318,63 @@ class TradingBotOrchestrator:
         self.enable_social_anomaly_sleeve = bool(enable_social_anomaly_sleeve)
         self.stop_reentry_cooldown_hours: float = 24.0
         self._stop_loss_cooldowns: dict[str, datetime] = {}
+        load_cooldowns_fn = getattr(self.audit_store, "get_active_cooldowns", None)
+        if callable(load_cooldowns_fn):
+            try:
+                loaded_cooldowns = load_cooldowns_fn()
+                if isinstance(loaded_cooldowns, dict):
+                    self._stop_loss_cooldowns.update(loaded_cooldowns)
+            except Exception as exc:
+                logger.warning("Could not load persisted symbol cooldowns: %s", exc)
         self._pre_close_trims_done: set[tuple[str, str]] = set()
         self.ai_cache_ttl_minutes: float = 60.0
-        self._ai_signal_cache: dict[str, tuple[datetime, AnalystEvaluationResult]] = {}
+        self._ai_signal_cache: dict[str, tuple[datetime, str, AnalystEvaluationResult]] = {}
+
+    def _record_stop_cooldown(
+        self,
+        symbol: str,
+        now_ny: datetime,
+        reason: str = "",
+    ) -> datetime:
+        """Record a post-stop-loss/defensive cooldown in memory and SQLite."""
+        normalized = symbol.strip().upper()
+        expires_at = now_ny + timedelta(hours=self.stop_reentry_cooldown_hours)
+        self._stop_loss_cooldowns[normalized] = expires_at
+        persist_fn = getattr(self.audit_store, "set_symbol_cooldown", None)
+        if callable(persist_fn):
+            try:
+                persist_fn(
+                    symbol=normalized,
+                    expires_at=expires_at,
+                    reason=reason,
+                    now=now_ny,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Could not persist symbol cooldown for %s: %s", normalized, exc
+                )
+        return expires_at
+
+    @staticmethod
+    def _build_news_fingerprint(news_items: Sequence[Any]) -> str:
+        """Build a deterministic fingerprint of the current news set to invalidate AI cache on breaking news."""
+        if not news_items:
+            return "0:none"
+        timestamps: list[str] = []
+        headlines: list[str] = []
+        for item in news_items:
+            pub = getattr(item, "published_at", None)
+            if isinstance(pub, datetime):
+                timestamps.append(pub.isoformat())
+            elif pub is not None:
+                timestamps.append(str(pub))
+            hl = getattr(item, "headline", "")
+            if hl:
+                headlines.append(str(hl).strip()[:100])
+        latest_ts = max(timestamps) if timestamps else "none"
+        digest_input = f"{len(news_items)}|{latest_ts}|{'||'.join(sorted(headlines))}"
+        short_hash = hashlib.sha256(digest_input.encode("utf-8")).hexdigest()[:16]
+        return f"{len(news_items)}:{short_hash}"
 
     @property
     def screener(self) -> UniverseScreener:
@@ -504,8 +559,10 @@ class TradingBotOrchestrator:
                             or (limit_price is not None and limit_price <= position.entry_price)
                         )
                     ):
-                        self._stop_loss_cooldowns[symbol] = now_ny + timedelta(
-                            hours=self.stop_reentry_cooldown_hours
+                        self._record_stop_cooldown(
+                            symbol=symbol,
+                            now_ny=now_ny,
+                            reason=result.exit_reason or result.action,
                         )
                     close_fn = self.notifier.notify_position_closed
                     try:
@@ -1067,6 +1124,7 @@ class TradingBotOrchestrator:
         avg_volumes_20d: Mapping[str, float],
         pre_screened: UniverseScreeningResult | None = None,
         available_capital: float | None = None,
+        spy_above_sma200: bool | None = None,
     ) -> TickerPipelineOutcome:
         """Run a single symbol sequentially through stages 1-5 of the decision funnel."""
         # Stage 1: Universe screening
@@ -1222,17 +1280,42 @@ class TradingBotOrchestrator:
                     screening_result=screening,
                 )
 
-        # Stage 3: AI Analyst evaluation (with 60-minute intraday cache in live prefilter mode)
-        cached_ai = (
-            self._ai_signal_cache.get(symbol)
-            if self.skip_ai_on_prefilter_fail and self.ai_cache_ttl_minutes > 0.0
-            else None
-        )
-        if cached_ai is not None and (now_ny - cached_ai[0]) < timedelta(
-            minutes=self.ai_cache_ttl_minutes
-        ):
-            analyst_result = cached_ai[1]
-        else:
+        # Stage 3: AI Analyst evaluation (with 60-minute news-fingerprint cache in memory + SQLite)
+        news_fp = self._build_news_fingerprint(news_items)
+        analyst_result: AnalystEvaluationResult | None = None
+        use_ai_cache = self.skip_ai_on_prefilter_fail and self.ai_cache_ttl_minutes > 0.0
+        if use_ai_cache:
+            cached_mem = self._ai_signal_cache.get(symbol)
+            if (
+                cached_mem is not None
+                and cached_mem[1] == news_fp
+                and (now_ny - cached_mem[0]) < timedelta(minutes=self.ai_cache_ttl_minutes)
+            ):
+                analyst_result = cached_mem[2]
+            else:
+                get_cache_fn = getattr(self.audit_store, "get_ai_signal_cache", None)
+                if callable(get_cache_fn):
+                    try:
+                        cached_json = get_cache_fn(
+                            symbol=symbol,
+                            news_fingerprint=news_fp,
+                            max_age_minutes=self.ai_cache_ttl_minutes,
+                            now=now_ny,
+                        )
+                        if isinstance(cached_json, str) and cached_json:
+                            analyst_result = AnalystEvaluationResult.model_validate_json(
+                                cached_json
+                            )
+                            self._ai_signal_cache[symbol] = (
+                                now_ny,
+                                news_fp,
+                                analyst_result,
+                            )
+                    except Exception as exc:
+                        logger.warning(
+                            "Could not restore SQLite AI cache for %s: %s", symbol, exc
+                        )
+        if analyst_result is None:
             analyst_result = self.analyst.evaluate(
                 symbol=symbol,
                 current_volume=cur_vol,
@@ -1240,8 +1323,23 @@ class TradingBotOrchestrator:
                 news_items=news_items,
                 as_of=now_ny,
             )
-            if self.skip_ai_on_prefilter_fail and self.ai_cache_ttl_minutes > 0.0:
-                self._ai_signal_cache[symbol] = (now_ny, analyst_result)
+            if use_ai_cache:
+                self._ai_signal_cache[symbol] = (now_ny, news_fp, analyst_result)
+                set_cache_fn = getattr(self.audit_store, "set_ai_signal_cache", None)
+                if callable(set_cache_fn) and isinstance(
+                    analyst_result, AnalystEvaluationResult
+                ):
+                    try:
+                        set_cache_fn(
+                            symbol=symbol,
+                            news_fingerprint=news_fp,
+                            payload_json=analyst_result.model_dump_json(),
+                            cached_at=now_ny,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "Could not persist SQLite AI cache for %s: %s", symbol, exc
+                        )
         if not analyst_result.approved:
             return TickerPipelineOutcome(
                 symbol=symbol,
@@ -1292,6 +1390,7 @@ class TradingBotOrchestrator:
             correlation_matrix=correlation_matrix,
             fed_dates=fed_dates,
             earnings_dates=earnings_dts,
+            spy_above_sma200=spy_above_sma200,
         )
         decision = self.guardian.evaluate(candidate, context)
 
@@ -1674,8 +1773,10 @@ class TradingBotOrchestrator:
                             and closed_entry > 0.0
                             and closed_exit <= closed_entry
                         ):
-                            self._stop_loss_cooldowns[closed_sym] = now_ny + timedelta(
-                                hours=self.stop_reentry_cooldown_hours
+                            self._record_stop_cooldown(
+                                symbol=closed_sym,
+                                now_ny=now_ny,
+                                reason=str(closed_pos.get("reason", "Broker GTC stop filled")),
                             )
                         close_fn = getattr(self.notifier, "notify_position_closed", None)
                         if callable(close_fn):
@@ -1725,6 +1826,31 @@ class TradingBotOrchestrator:
         }
         cleaned_symbols = [raw.strip().upper() for raw in symbols if raw.strip()]
 
+        # Reconcile resting OPEN BUY orders so we never double-buy or double-spend cash
+        open_buy_symbols: set[str] = set()
+        reserved_buy_notional: float = 0.0
+        get_open_buys_fn = getattr(self.execution_client, "get_open_buy_orders", None)
+        if callable(get_open_buys_fn):
+            try:
+                fetched_syms, fetched_notional = get_open_buys_fn()
+                open_buy_symbols = {
+                    str(s).strip().upper()
+                    for s in (fetched_syms or ())
+                    if str(s).strip()
+                }
+                reserved_buy_notional = max(0.0, float(fetched_notional or 0.0))
+            except Exception as exc:
+                logger.warning("Could not reconcile OPEN BUY orders: %s", exc)
+        if remaining_cash is not None and reserved_buy_notional > 0.0:
+            remaining_cash = max(0.0, remaining_cash - reserved_buy_notional)
+            logger.info(
+                "Reserved $%.2f across %d OPEN BUY order(s) (%s); effective available cash: $%.2f",
+                reserved_buy_notional,
+                len(open_buy_symbols),
+                ",".join(sorted(open_buy_symbols)),
+                remaining_cash,
+            )
+
         # Cash-only guard: skip new entry scanning when broker cash is exhausted (no margin buying)
         min_cash = 15.0 if self.allow_fractional_shares else 100.0
         if remaining_cash is not None and remaining_cash < min_cash:
@@ -1759,8 +1885,20 @@ class TradingBotOrchestrator:
         resolved_fed_dates = fed_dates if fed_dates else self.default_fed_dates
 
         shared_vix: float | None = None
+        shared_spy_above_sma200: bool | None = None
         if cleaned_symbols and type(self.screener) is UniverseScreener:
             shared_vix = self.screener.market_data.get_vix()
+            if self.guardian.config.enable_macro_regime_scaling:
+                try:
+                    spy_ind = self.screener.market_data.get_technical_indicators("SPY")
+                    if spy_ind is not None and spy_ind.sma_200 > 0.0:
+                        shared_spy_above_sma200 = bool(
+                            spy_ind.current_price > spy_ind.sma_200
+                        )
+                except Exception as exc:
+                    logger.warning(
+                        "Could not fetch SPY SMA_200 macro regime indicator: %s", exc
+                    )
 
         pre_screened_map: dict[str, UniverseScreeningResult] = {}
         pre_screen_errors: dict[str, str] = {}
@@ -1772,7 +1910,7 @@ class TradingBotOrchestrator:
             pos.symbol.strip().upper()
             for pos in active_portfolio
             if getattr(pos, "symbol", None)
-        }
+        } | open_buy_symbols
         vix_blocked_reason: str | None = None
         if (
             self.skip_ai_on_prefilter_fail
@@ -1797,6 +1935,17 @@ class TradingBotOrchestrator:
         if len(cleaned_symbols) > 1 and self.max_candidates_for_ai > 0:
             symbols_to_screen: list[str] = []
             for symbol in cleaned_symbols:
+                if symbol in open_buy_symbols:
+                    prefiltered_skip_outcomes[symbol] = TickerPipelineOutcome(
+                        symbol=symbol,
+                        stage_reached="order_prefilter",
+                        status="skipped_open_buy_order",
+                        approved=False,
+                        reasons=[
+                            f"Symbol {symbol} already has an OPEN BUY order (skipped duplicate entry)"
+                        ],
+                    )
+                    continue
                 if self.skip_ai_on_prefilter_fail and symbol in held_symbols:
                     prefiltered_skip_outcomes[symbol] = TickerPipelineOutcome(
                         symbol=symbol,
@@ -2079,6 +2228,19 @@ class TradingBotOrchestrator:
                     )
                     continue
 
+            if symbol in open_buy_symbols:
+                outcomes_by_symbol[symbol] = TickerPipelineOutcome(
+                    symbol=symbol,
+                    stage_reached="order_prefilter",
+                    status="skipped_open_buy_order",
+                    approved=False,
+                    reasons=[
+                        f"Symbol {symbol} already has an OPEN BUY order (skipped duplicate entry)"
+                    ],
+                    screening_result=pre_screened,
+                )
+                continue
+
             min_cash = 15.0 if self.allow_fractional_shares else 100.0
             if remaining_cash is not None and remaining_cash < min_cash:
                 outcomes_by_symbol[symbol] = TickerPipelineOutcome(
@@ -2109,6 +2271,7 @@ class TradingBotOrchestrator:
                     avg_volumes_20d=normalized_avg_vols,
                     pre_screened=pre_screened,
                     available_capital=remaining_cash,
+                    spy_above_sma200=shared_spy_above_sma200,
                 )
             except Exception as exc:
                 logger.exception("Error processing symbol %s: %s", symbol, exc)
@@ -2595,6 +2758,7 @@ def _build_orchestrator_from_settings(
             max_sector_exposure_pct=settings.max_sector_exposure_pct,
             kelly_fraction=settings.kelly_fraction,
             max_stop_loss_pct=settings.max_stop_loss_pct,
+            enable_macro_regime_scaling=settings.enable_macro_regime_scaling,
         )
     )
     return TradingBotOrchestrator(

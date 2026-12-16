@@ -49,6 +49,7 @@ class StrategySettings:
     allow_fractional_shares: bool = False
     max_capital_budget: float = 0.0
     enable_social_anomaly_sleeve: bool = False
+    enable_macro_regime_scaling: bool = False
     confirmation_delay_minutes: float = 2.0
     max_confirmation_delay_minutes: float = 5.0
     default_sector: str = "Technology"
@@ -236,6 +237,9 @@ def load_strategy_settings(
         ),
         enable_social_anomaly_sleeve=bool(
             raw_data.get("enable_social_anomaly_sleeve", defaults.enable_social_anomaly_sleeve)
+        ),
+        enable_macro_regime_scaling=bool(
+            raw_data.get("enable_macro_regime_scaling", defaults.enable_macro_regime_scaling)
         ),
         confirmation_delay_minutes=float(
             raw_data.get("confirmation_delay_minutes", defaults.confirmation_delay_minutes)

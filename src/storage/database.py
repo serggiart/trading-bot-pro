@@ -198,6 +198,22 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         partial_take_profit_done INTEGER NOT NULL DEFAULT 0
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS symbol_cooldowns (
+        symbol TEXT PRIMARY KEY,
+        expires_at TEXT NOT NULL,
+        reason TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS ai_signal_cache (
+        symbol TEXT PRIMARY KEY,
+        news_fingerprint TEXT NOT NULL,
+        cached_at TEXT NOT NULL,
+        payload_json TEXT NOT NULL
+    )
+    """,
 )
 
 
@@ -1044,6 +1060,111 @@ class TradingAuditStore:
             updated_at=_parse_ny_datetime(row["updated_at"]),
             partial_take_profit_done=bool(row["partial_take_profit_done"]),
         )
+
+    # ------------------------------------------------------------------
+    # Persistent Cooldowns & News-Fingerprint AI Signal Cache
+    # ------------------------------------------------------------------
+
+    def set_symbol_cooldown(
+        self,
+        symbol: str,
+        expires_at: datetime,
+        reason: str = "",
+        now: datetime | None = None,
+    ) -> None:
+        """Persist a post-stop-loss or defensive re-entry cooldown for `symbol`."""
+        normalized_symbol = _normalize_symbol(symbol)
+        expires_ny = _ensure_ny_datetime(expires_at)
+        now_ny = _ensure_ny_datetime(now)
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO symbol_cooldowns (symbol, expires_at, reason, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(symbol) DO UPDATE SET
+                    expires_at = excluded.expires_at,
+                    reason = excluded.reason,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    normalized_symbol,
+                    expires_ny.isoformat(),
+                    str(reason).strip(),
+                    now_ny.isoformat(),
+                ),
+            )
+
+    def get_active_cooldowns(self, now: datetime | None = None) -> dict[str, datetime]:
+        """Return all non-expired symbol cooldowns mapped to their NY expiration datetime."""
+        now_ny = _ensure_ny_datetime(now)
+        active: dict[str, datetime] = {}
+        with self.transaction() as conn:
+            rows = conn.execute(
+                "SELECT symbol, expires_at FROM symbol_cooldowns"
+            ).fetchall()
+        for row in rows:
+            exp = _parse_ny_datetime(row["expires_at"])
+            if exp > now_ny:
+                active[str(row["symbol"])] = exp
+        return active
+
+    def set_ai_signal_cache(
+        self,
+        symbol: str,
+        news_fingerprint: str,
+        payload_json: str,
+        cached_at: datetime | None = None,
+    ) -> None:
+        """Persist an AI Analyst evaluation JSON keyed by symbol and news fingerprint."""
+        normalized_symbol = _normalize_symbol(symbol)
+        ts_ny = _ensure_ny_datetime(cached_at)
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO ai_signal_cache (symbol, news_fingerprint, cached_at, payload_json)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(symbol) DO UPDATE SET
+                    news_fingerprint = excluded.news_fingerprint,
+                    cached_at = excluded.cached_at,
+                    payload_json = excluded.payload_json
+                """,
+                (
+                    normalized_symbol,
+                    str(news_fingerprint),
+                    ts_ny.isoformat(),
+                    str(payload_json),
+                ),
+            )
+
+    def get_ai_signal_cache(
+        self,
+        symbol: str,
+        news_fingerprint: str,
+        max_age_minutes: float = 60.0,
+        now: datetime | None = None,
+    ) -> str | None:
+        """Return cached AI Analyst payload JSON if fingerprint matches and TTL has not expired."""
+        if max_age_minutes <= 0.0:
+            return None
+        normalized_symbol = _normalize_symbol(symbol)
+        now_ny = _ensure_ny_datetime(now)
+        with self.transaction() as conn:
+            row = conn.execute(
+                """
+                SELECT news_fingerprint, cached_at, payload_json
+                FROM ai_signal_cache
+                WHERE symbol = ?
+                """,
+                (normalized_symbol,),
+            ).fetchone()
+        if row is None:
+            return None
+        if str(row["news_fingerprint"]) != str(news_fingerprint):
+            return None
+        cached_ny = _parse_ny_datetime(row["cached_at"])
+        if (now_ny - cached_ny) >= timedelta(minutes=max_age_minutes):
+            return None
+        return str(row["payload_json"])
 
 
 AuditDatabase = TradingAuditStore

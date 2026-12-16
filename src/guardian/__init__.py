@@ -23,6 +23,7 @@ from src.guardian.rules import (
     check_sector_correlation,
     check_shock_reversal_entry,
     check_vix_regime,
+    compute_macro_regime_scale,
 )
 from src.guardian.sizing import (
     calculate_atr_position_size,
@@ -51,5 +52,6 @@ __all__ = [
     "check_sector_correlation",
     "check_shock_reversal_entry",
     "check_vix_regime",
+    "compute_macro_regime_scale",
     "normalize_to_ny",
 ]

@@ -645,3 +645,72 @@ def test_position_state_migrates_legacy_db_and_persists_partial_take_profit_done
     )
     assert kept.partial_take_profit_done is True
     store.close()
+
+
+def test_symbol_cooldown_persistence_and_expiry(tmp_path: Path) -> None:
+    store = TradingAuditStore(tmp_path / "cooldowns.db")
+    now = datetime(2026, 12, 16, 11, 0, tzinfo=NY_TIMEZONE)
+
+    store.set_symbol_cooldown(
+        symbol="nvda",
+        expires_at=now + timedelta(hours=24),
+        reason="TRAILING_STOP_EXIT",
+        now=now,
+    )
+    store.set_symbol_cooldown(
+        symbol="AMD",
+        expires_at=now - timedelta(minutes=5),
+        reason="Expired stop",
+        now=now - timedelta(hours=24),
+    )
+
+    active = store.get_active_cooldowns(now=now)
+    assert list(active.keys()) == ["NVDA"]
+    assert active["NVDA"] == now + timedelta(hours=24)
+
+    # After 25 hours, NVDA cooldown is expired
+    assert store.get_active_cooldowns(now=now + timedelta(hours=25)) == {}
+    store.close()
+
+
+def test_ai_signal_cache_fingerprint_and_ttl(tmp_path: Path) -> None:
+    store = TradingAuditStore(tmp_path / "ai_cache.db")
+    now = datetime(2026, 12, 16, 11, 0, tzinfo=NY_TIMEZONE)
+
+    store.set_ai_signal_cache(
+        symbol="aapl",
+        news_fingerprint="3:abc123",
+        payload_json='{"ticker":"AAPL","approved":true}',
+        cached_at=now,
+    )
+    # Matching fingerprint within TTL -> cache hit
+    assert (
+        store.get_ai_signal_cache(
+            symbol="AAPL",
+            news_fingerprint="3:abc123",
+            max_age_minutes=60.0,
+            now=now + timedelta(minutes=30),
+        )
+        == '{"ticker":"AAPL","approved":true}'
+    )
+    # Breaking news changes fingerprint -> cache miss
+    assert (
+        store.get_ai_signal_cache(
+            symbol="AAPL",
+            news_fingerprint="4:def456",
+            max_age_minutes=60.0,
+            now=now + timedelta(minutes=5),
+        )
+        is None
+    )
+    # Expired TTL -> cache miss
+    assert (
+        store.get_ai_signal_cache(
+            symbol="AAPL",
+            news_fingerprint="3:abc123",
+            max_age_minutes=60.0,
+            now=now + timedelta(minutes=61),
+        )
+        is None
+    )
+    store.close()

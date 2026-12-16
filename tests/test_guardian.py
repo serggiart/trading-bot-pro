@@ -735,3 +735,116 @@ def test_defensive_shock_exit_triggers_a_b_and_c() -> None:
         now=datetime(2026, 11, 18, 15, 52, tzinfo=NY_TZ),
     )
     assert trig_c_full.action == "DEFENSIVE_SHOCK_EXIT"
+
+
+def test_compute_macro_regime_scale_boundaries() -> None:
+    from src.guardian import compute_macro_regime_scale
+
+    disabled_cfg = GuardianConfig(enable_macro_regime_scaling=False)
+    assert compute_macro_regime_scale(28.0, False, disabled_cfg)[:2] == (1.0, None)
+
+    cfg = GuardianConfig(
+        enable_macro_regime_scaling=True,
+        vix_scale_mid_threshold=20.0,
+        vix_scale_mid_factor=0.65,
+        vix_scale_high_threshold=25.0,
+        vix_scale_high_factor=0.40,
+        bear_market_max_exposure_pct=0.35,
+    )
+    # Calm VIX (<= 20.0)
+    assert compute_macro_regime_scale(18.0, True, cfg)[:2] == (1.0, None)
+    assert compute_macro_regime_scale(20.0, True, cfg)[:2] == (1.0, None)
+    # Moderate VIX (20.0, 25.0]
+    assert compute_macro_regime_scale(20.01, True, cfg)[:2] == (0.65, None)
+    assert compute_macro_regime_scale(25.0, None, cfg)[:2] == (0.65, None)
+    # Elevated VIX (25.0, 30.0] + Bear SPY < SMA_200
+    assert compute_macro_regime_scale(25.01, False, cfg)[:2] == (0.40, 0.35)
+    assert compute_macro_regime_scale(29.9, False, cfg)[:2] == (0.40, 0.35)
+    # Invalid VIX falls back to conservative high factor
+    assert compute_macro_regime_scale(float("nan"), False, cfg)[:2] == (0.40, 0.35)
+
+
+def test_guardian_macro_regime_vix_scaling_and_spy_bear_cap() -> None:
+    now_ny = datetime(2026, 12, 16, 11, 0, tzinfo=NY_TZ)
+    cfg = GuardianConfig(
+        enable_macro_regime_scaling=True,
+        risk_per_trade_pct=0.02,
+        max_asset_exposure_pct=0.50,
+        max_sector_exposure_pct=0.50,
+        bear_market_max_exposure_pct=0.35,
+        use_kelly_cap=False,
+    )
+    guardian = RiskGuardian(cfg)
+    candidate = TradeCandidate(
+        symbol="AAPL",
+        sector="Technology",
+        entry_price=100.0,
+        atr=2.0,
+    )
+
+    # VIX 15 (1.0x) vs VIX 22 (0.65x) vs VIX 27 (0.40x)
+    d_calm = guardian.evaluate(
+        candidate,
+        MarketContext(now=now_ny, vix=15.0, starting_equity=100_000.0, spy_above_sma200=True),
+    )
+    d_mid = guardian.evaluate(
+        candidate,
+        MarketContext(now=now_ny, vix=22.0, starting_equity=100_000.0, spy_above_sma200=True),
+    )
+    d_high = guardian.evaluate(
+        candidate,
+        MarketContext(now=now_ny, vix=27.0, starting_equity=100_000.0, spy_above_sma200=True),
+    )
+    assert d_calm.approved and d_mid.approved and d_high.approved
+    assert d_calm.recommended_shares > d_mid.recommended_shares > d_high.recommended_shares
+    assert d_mid.recommended_shares == int(d_calm.recommended_shares * 0.65)
+    assert d_high.recommended_shares == int(d_calm.recommended_shares * 0.40)
+
+    # Hard VIX veto (> 30) still applies
+    d_veto_vix = guardian.evaluate(
+        candidate,
+        MarketContext(now=now_ny, vix=30.5, starting_equity=100_000.0, spy_above_sma200=True),
+    )
+    assert not d_veto_vix.approved
+
+    # SPY < SMA_200 caps total portfolio exposure to 35% ($35,000 of $100,000)
+    # With $25,000 already invested, only $10,000 budget remains (100 shares at $100)
+    d_bear_capped = guardian.evaluate(
+        candidate,
+        MarketContext(
+            now=now_ny,
+            vix=15.0,
+            starting_equity=100_000.0,
+            spy_above_sma200=False,
+            portfolio_positions=[
+                PortfolioPosition(symbol="JNJ", sector="Healthcare", market_value=25_000.0)
+            ],
+        ),
+    )
+    assert d_bear_capped.approved
+    assert d_bear_capped.recommended_shares == 100
+
+    # With $35,000 already invested (35% cap reached), new entries are vetoed
+    d_bear_veto = guardian.evaluate(
+        candidate,
+        MarketContext(
+            now=now_ny,
+            vix=15.0,
+            starting_equity=100_000.0,
+            spy_above_sma200=False,
+            portfolio_positions=[
+                PortfolioPosition(symbol="JNJ", sector="Healthcare", market_value=35_000.0)
+            ],
+        ),
+    )
+    assert not d_bear_veto.approved
+    assert any("Bear macro regime" in r for r in d_bear_veto.veto_reasons)
+
+
+def test_guardian_config_macro_validation_bounds() -> None:
+    with pytest.raises(ValueError, match="vix_scale_high_threshold"):
+        GuardianConfig(vix_scale_mid_threshold=25.0, vix_scale_high_threshold=20.0)
+    with pytest.raises(ValueError, match="VIX scale factors"):
+        GuardianConfig(vix_scale_mid_factor=0.40, vix_scale_high_factor=0.65)
+    with pytest.raises(ValueError, match="bear_market_max_exposure_pct"):
+        GuardianConfig(bear_market_max_exposure_pct=0.0)
