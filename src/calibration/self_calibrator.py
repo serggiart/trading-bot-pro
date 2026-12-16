@@ -167,7 +167,7 @@ class StrategySelfCalibrator:
             runner_trailing_atr_mult=settings.runner_trailing_atr_mult,
             allow_fractional_shares=settings.allow_fractional_shares,
         )
-        ticker_guardian = self._guardian_for_settings(settings)
+        ticker_guardian = _guardian_for_settings(settings)
 
         scores: list[TickerCalibrationScore] = []
         for sym in symbols:
