@@ -329,6 +329,7 @@ class TradingBotOrchestrator:
         self._pre_close_trims_done: set[tuple[str, str]] = set()
         self.ai_cache_ttl_minutes: float = 60.0
         self._ai_signal_cache: dict[str, tuple[datetime, str, AnalystEvaluationResult]] = {}
+        self._defensive_shock_cache: dict[str, tuple[datetime, str, Any]] = {}
 
     def _record_stop_cooldown(
         self,
@@ -650,12 +651,69 @@ class TradingBotOrchestrator:
             eval_shock_fn = getattr(self.analyst, "evaluate_shock", None)
             if callable(eval_shock_fn):
                 try:
-                    shock_res = eval_shock_fn(
-                        symbol=symbol,
-                        sec_events=sec_events,
-                        as_of=now_ny,
-                        log_to_audit=not dry_run,
+                    prefetched_news: list[Any] | None = None
+                    fetch_news_fn = getattr(self.news_aggregator, "fetch_news", None)
+                    if callable(fetch_news_fn) and (
+                        type(self.analyst) is GeminiAnalyst
+                        or isinstance(self.news_aggregator, NewsAggregator)
+                    ):
+                        try:
+                            lookback_h = getattr(
+                                getattr(self.analyst, "config", None), "lookback_hours", 48
+                            )
+                            raw_news = fetch_news_fn(
+                                symbol, lookback_hours=lookback_h, as_of=now_ny
+                            )
+                            if isinstance(raw_news, (list, tuple)):
+                                collected_news = list(raw_news)
+                                fetch_rss = getattr(
+                                    self.news_aggregator, "fetch_google_news_rss", None
+                                )
+                                if callable(fetch_rss):
+                                    try:
+                                        rss_items = fetch_rss(
+                                            symbol, lookback_days=1, as_of=now_ny
+                                        )
+                                        if isinstance(rss_items, (list, tuple)):
+                                            collected_news.extend(rss_items)
+                                    except Exception:
+                                        pass
+                                prefetched_news = NewsAggregator.deduplicate(collected_news)
+                        except Exception as exc:
+                            logger.debug(
+                                "Defensive news prefetch skipped for %s: %s", symbol, exc
+                            )
+
+                    news_fp = (
+                        self._build_news_fingerprint(prefetched_news)
+                        if prefetched_news is not None
+                        else f"default:{now_ny.strftime('%Y-%m-%d')}"
                     )
+                    cached_shock = self._defensive_shock_cache.get(symbol)
+                    if (
+                        cached_shock is not None
+                        and cached_shock[1] == news_fp
+                        and (now_ny - cached_shock[0]) < timedelta(minutes=15.0)
+                    ):
+                        shock_res = cached_shock[2]
+                    else:
+                        shock_kwargs: dict[str, Any] = {
+                            "symbol": symbol,
+                            "sec_events": sec_events,
+                            "as_of": now_ny,
+                            "log_to_audit": not dry_run,
+                        }
+                        if prefetched_news is not None:
+                            shock_kwargs["news_items"] = prefetched_news
+                        is_pre_close_only = is_pre_close_frac and not is_severe_drop
+                        if type(self.analyst) is GeminiAnalyst:
+                            shock_kwargs["require_velocity_spike"] = is_pre_close_only
+                            shock_kwargs["skip_if_non_negative_and_calm"] = (
+                                is_pre_close_only and intraday_drop_pct >= 0.0
+                            )
+                        shock_res = eval_shock_fn(**shock_kwargs)
+                        self._defensive_shock_cache[symbol] = (now_ny, news_fp, shock_res)
+
                     metrics = getattr(shock_res, "anomaly_metrics", None)
                     report = getattr(shock_res, "report", None)
                     news_velocity_spike = bool(getattr(metrics, "news_velocity_spike", False))
@@ -2726,6 +2784,7 @@ def _build_orchestrator_from_settings(
         peak_score_threshold=settings.peak_score_threshold,
         partial_take_profit_pct=settings.partial_take_profit_pct,
         runner_trailing_atr_mult=settings.runner_trailing_atr_mult,
+        min_runner_notional=settings.min_runner_notional,
         max_hold_hours=settings.max_hold_hours,
         use_market_hours_for_time_exit=settings.use_market_hours_for_time_exit,
         min_target_return_pct=settings.min_target_return_pct,
@@ -2759,6 +2818,7 @@ def _build_orchestrator_from_settings(
             kelly_fraction=settings.kelly_fraction,
             max_stop_loss_pct=settings.max_stop_loss_pct,
             enable_macro_regime_scaling=settings.enable_macro_regime_scaling,
+            bear_market_max_exposure_pct=settings.bear_market_max_exposure_pct,
         )
     )
     return TradingBotOrchestrator(

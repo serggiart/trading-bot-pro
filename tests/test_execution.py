@@ -1157,3 +1157,64 @@ def test_stale_iex_bid_floor_guard_protects_limit_sell_price(tmp_path: Path) -> 
     # Limit sell price must be anchored to $147.55 * (1 - 0.003) = $147.11, NOT $128.24!
     assert res.order_result.limit_price == pytest.approx(147.11, abs=0.02)
     store.close()
+
+
+def test_min_runner_notional_prevents_micro_position_after_partial_tp(tmp_path: Path) -> None:
+    store = TradingAuditStore(tmp_path / "min_runner.db")
+    cfg = ExecutionConfig(
+        peak_activation_pct=0.06,
+        peak_pullback_pct=0.02,
+        peak_score_threshold=0.0,
+        partial_take_profit_pct=0.50,
+        min_runner_notional=40.0,
+    )
+    now_ny = datetime(2026, 12, 17, 14, 0, tzinfo=NY_TIMEZONE)
+
+    # 1) Small $50 position (0.1 @ $500): 50% remainder is $25 < $40 -> exits 100% cleanly!
+    mock_broker_small = _make_mock_trading_client(order_id="full-exit-1")
+    client_small = AlpacaExecutionClient(audit_store=store, trading_client=mock_broker_small, config=cfg)
+    pm_small = PositionManager(execution_client=client_small, audit_store=store, config=cfg)
+    pos_small = ManagedPosition(
+        symbol="META",
+        qty=0.10,
+        entry_price=450.0,
+        current_stop_price=452.0,
+        atr_14=5.0,
+        opened_at=now_ny - timedelta(hours=2),
+        highest_price=520.0,
+    )
+    res_small = pm_small.evaluate_and_manage(
+        pos_small,
+        current_price=500.0,
+        bid_price=500.0,
+        now=now_ny,
+    )
+    assert res_small.should_exit is True
+    assert res_small.action == "PEAK_EXHAUSTION_EXIT"
+    assert res_small.order_result is not None
+    assert res_small.order_result.qty == pytest.approx(0.10)
+
+    # 2) Larger $120 position (0.24 @ $500): 50% remainder is $60 >= $40 -> partial 50% exit!
+    mock_broker_big = _make_mock_trading_client(order_id="part-exit-1")
+    client_big = AlpacaExecutionClient(audit_store=store, trading_client=mock_broker_big, config=cfg)
+    pm_big = PositionManager(execution_client=client_big, audit_store=store, config=cfg)
+    pos_big = ManagedPosition(
+        symbol="AMZN",
+        qty=0.24,
+        entry_price=450.0,
+        current_stop_price=452.0,
+        atr_14=5.0,
+        opened_at=now_ny - timedelta(hours=2),
+        highest_price=520.0,
+    )
+    res_big = pm_big.evaluate_and_manage(
+        pos_big,
+        current_price=500.0,
+        bid_price=500.0,
+        now=now_ny,
+    )
+    assert res_big.should_exit is True
+    assert res_big.action == "PEAK_PARTIAL_EXIT"
+    assert res_big.order_result is not None
+    assert res_big.order_result.qty == pytest.approx(0.12)
+    store.close()

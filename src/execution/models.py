@@ -39,6 +39,7 @@ class ExecutionConfig:
     peak_score_threshold: float = 70.0
     partial_take_profit_pct: float = 0.0
     runner_trailing_atr_mult: float = 0.0
+    min_runner_notional: float = 0.0
     max_hold_hours: float = 72.0
     use_market_hours_for_time_exit: bool = False
     min_target_return_pct: float = 0.01
@@ -83,6 +84,8 @@ class ExecutionConfig:
             raise ValueError("partial_take_profit_pct must be in [0, 1.0)")
         if self.runner_trailing_atr_mult < 0.0:
             raise ValueError("runner_trailing_atr_mult must be non-negative")
+        if self.min_runner_notional < 0.0:
+            raise ValueError("min_runner_notional must be non-negative")
 
 
 @dataclass(slots=True)

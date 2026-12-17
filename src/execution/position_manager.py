@@ -570,11 +570,12 @@ class PositionManager:
                         else float(math.floor(float(position.qty) * self.config.partial_take_profit_pct))
                     )
                     candidate_rem = round(float(position.qty) - candidate_sell, 4)
+                    min_runner = max(10.0, self.config.min_runner_notional)
                     if (
                         candidate_sell > 0.0
                         and candidate_rem > 0.0
                         and candidate_sell * current_price >= 10.0
-                        and candidate_rem * current_price >= 10.0
+                        and candidate_rem * current_price >= min_runner
                     ):
                         do_partial = True
                         sell_qty = candidate_sell

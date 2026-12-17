@@ -1707,7 +1707,7 @@ def test_max_capital_budget_uses_strictly_intraday_pl_for_circuit_breaker(tmp_pa
 def test_cooldown_persists_across_orchestrator_restart(tmp_path: Path) -> None:
     from main import TradingBotOrchestrator
 
-    now_ny = datetime(2026, 12, 16, 11, 0, tzinfo=NY_TIMEZONE)
+    now_ny = datetime.now(NY_TIMEZONE)
     db_path = tmp_path / "restart_cooldown.db"
     store1 = TradingAuditStore(db_path)
     bot1 = TradingBotOrchestrator(audit_store=store1)
@@ -1967,3 +1967,103 @@ def test_open_buy_orders_reconciliation_prevents_duplicates_and_reserves_cash(
     assert len(report_ok.ticker_outcomes) == 1
     assert report_ok.ticker_outcomes[0].status == "skipped_open_buy_order"
     mock_screener.screen_symbol.assert_not_called()
+
+
+def test_defensive_shock_cache_deduplicates_preclose_and_invalidates_on_breaking_news(
+    tmp_path: Path,
+) -> None:
+    from main import TradingBotOrchestrator
+    from src.analyst.models import NewsItem
+    from src.analyst.news import NewsAggregator
+    from src.execution import ManagedPosition
+
+    store = TradingAuditStore(tmp_path / "def_shock_cache.db")
+    base_ts = datetime(2026, 12, 17, 15, 50, tzinfo=NY_TIMEZONE)
+    news_list = [
+        NewsItem(
+            headline="AMD trades higher on steady volume",
+            summary="Routine update.",
+            source="Reuters",
+            published_at=base_ts - timedelta(minutes=10),
+            provider="finnhub",
+        )
+    ]
+
+    class _StubNews(NewsAggregator):
+        def __init__(self) -> None:
+            self.items = list(news_list)
+
+        def fetch_news(self, symbol: str, lookback_hours: int = 48, as_of=None):
+            return list(self.items)
+
+        def fetch_google_news_rss(self, symbol: str, lookback_days: int = 1, as_of=None):
+            return []
+
+        def fetch_sec_8k_events(self, symbol: str, as_of=None):
+            return []
+
+    stub_news = _StubNews()
+    mock_analyst = MagicMock()
+    mock_analyst.config = SimpleNamespace(lookback_hours=48)
+    mock_analyst.evaluate_shock.return_value = SimpleNamespace(
+        anomaly_metrics=SimpleNamespace(news_velocity_spike=False),
+        report=SimpleNamespace(
+            sentiment_score=0.5,
+            event_classification="NO_SHOCK_OR_NOISE",
+            confidence_score=0.9,
+            independent_sources_count=1,
+        ),
+    )
+
+    bot = TradingBotOrchestrator(
+        news_aggregator=stub_news,
+        analyst=mock_analyst,
+        audit_store=store,
+        notifier=MagicMock(),
+        enable_social_anomaly_sleeve=True,
+    )
+    pos = ManagedPosition(
+        symbol="AMD",
+        qty=0.069,
+        entry_price=490.92,
+        current_stop_price=470.0,
+        atr_14=10.0,
+        opened_at=base_ts - timedelta(hours=4),
+        highest_price=505.0,
+    )
+
+    # 10 consecutive minute cycles (15:50-15:54) with identical news -> ONLY 1 evaluate_shock call!
+    for minute in range(5):
+        bot._evaluate_defensive_shock_for_position(
+            position=pos,
+            current_price=504.0,
+            bid_price=504.0,
+            now_ny=base_ts + timedelta(minutes=minute),
+            dry_run=True,
+            intraday_drop_pct=0.025,
+            intraday_rvol=1.1,
+        )
+    assert mock_analyst.evaluate_shock.call_count == 1
+
+    # Breaking news arrives at 15:55 -> fingerprint changes -> cache invalidated -> 2nd call!
+    stub_news.items.append(
+        NewsItem(
+            headline="BREAKING: Unexpected regulatory probe announced",
+            summary="Regulators open inquiry.",
+            source="WSJ",
+            published_at=base_ts + timedelta(minutes=5),
+            provider="finnhub",
+        )
+    )
+    for minute in range(5, 10):
+        bot._evaluate_defensive_shock_for_position(
+            position=pos,
+            current_price=495.0,
+            bid_price=495.0,
+            now_ny=base_ts + timedelta(minutes=minute),
+            dry_run=True,
+            intraday_drop_pct=-0.015,
+            intraday_rvol=2.2,
+        )
+    assert mock_analyst.evaluate_shock.call_count == 2
+    store.close()

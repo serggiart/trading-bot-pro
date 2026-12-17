@@ -10,6 +10,37 @@ from src.universe.market_data import MarketDataClient
 from src.universe.models import NY_TIMEZONE, MarketQuote, UniverseConfig, UniverseScreeningResult
 
 
+def compute_effective_entry_spread_pct(
+    quote: MarketQuote,
+    max_spread_pct: float,
+    price_validated: bool,
+) -> float:
+    """Return effective entry spread for Limit BUY screening, guarding against stale IEX bids.
+
+    On Alpaca's free IEX feed, `bid_price` can sit 1%–12% below the validated last trade price
+    while `ask_price` sits tightly at NBBO (e.g. +0.05%). Because entries are strictly Limit BUYs
+    anchored to `ask_price`, an asymmetric stale IEX bid is ignored when `ask_price` is tight
+    against the cross-validated `price`. Genuinely wide or symmetric spreads are preserved.
+    """
+    raw_spread = float(quote.spread_pct)
+    if raw_spread <= max_spread_pct:
+        return raw_spread
+    source = str(getattr(quote, "source", "") or "").strip().lower()
+    if (
+        price_validated
+        and source in {"alpaca_iex", "iex"}
+        and quote.price > 0.0
+        and quote.ask_price > 0.0
+        and quote.bid_price > 0.0
+    ):
+        ask_dev_pct = abs(quote.ask_price - quote.price) / quote.price
+        bid_disc_pct = max(0.0, quote.price - quote.bid_price) / quote.price
+        tight_ask_cap = min(max_spread_pct, 0.005)
+        if ask_dev_pct <= tight_ask_cap and bid_disc_pct > max(max_spread_pct, ask_dev_pct * 2.0):
+            return ask_dev_pct
+    return raw_spread
+
+
 def _project_intraday_iex_volume(volume: float, now: datetime | None) -> float:
     """Project cumulative intraday IEX volume to full-session run-rate during NY market hours."""
     if volume <= 0.0 or now is None:
@@ -134,10 +165,16 @@ class UniverseScreener:
 
         if resolved_quote.bid_price <= 0.0 or resolved_quote.ask_price <= 0.0:
             rejection_reasons.append("Invalid or missing bid/ask quote")
-        elif resolved_quote.spread_pct > self.config.max_spread_pct:
-            rejection_reasons.append(
-                f"Excessive bid/ask spread: {resolved_quote.spread_pct:.4%} > {self.config.max_spread_pct:.4%}"
+        else:
+            effective_spread = compute_effective_entry_spread_pct(
+                resolved_quote,
+                max_spread_pct=self.config.max_spread_pct,
+                price_validated=validation.is_valid,
             )
+            if effective_spread > self.config.max_spread_pct:
+                rejection_reasons.append(
+                    f"Excessive bid/ask spread: {resolved_quote.spread_pct:.4%} > {self.config.max_spread_pct:.4%}"
+                )
 
         avg_vol_20d = float(getattr(indicators, "avg_volume_20d", 0.0) or 0.0)
         effective_iex_volume = (

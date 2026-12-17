@@ -704,3 +704,73 @@ def test_market_data_ttl_cache_and_morning_iex_run_rate_projection() -> None:
     # After close (16:05 ET), volume is not scaled upward
     after_close_ny = datetime(2026, 11, 20, 16, 5, tzinfo=NY_TIMEZONE)
     assert _project_intraday_iex_volume(63_194.0, after_close_ny) == pytest.approx(63_194.0)
+
+
+def test_effective_entry_spread_guards_stale_iex_bid_only() -> None:
+    from src.universe.models import MarketQuote
+    from src.universe.screener import compute_effective_entry_spread_pct
+
+    # 1) Asymmetric stale IEX bid (bid 3% below last trade, ask 0.05% above) -> tight effective spread
+    q_stale_bid = MarketQuote(
+        symbol="AAPL",
+        price=327.83,
+        bid_price=318.00,
+        ask_price=328.00,
+        spread_pct=(328.00 - 318.00) / 323.00,
+        volume=1_000_000.0,
+        source="alpaca_iex",
+    )
+    eff = compute_effective_entry_spread_pct(q_stale_bid, max_spread_pct=0.003, price_validated=True)
+    assert eff == pytest.approx(abs(328.00 - 327.83) / 327.83)
+    assert eff <= 0.003
+
+    # 2) Inflated IEX ask (ask 3.7% above last trade) -> MUST keep wide spread & reject!
+    q_bad_ask = MarketQuote(
+        symbol="AAPL",
+        price=327.83,
+        bid_price=327.80,
+        ask_price=340.00,
+        spread_pct=(340.00 - 327.80) / 333.90,
+        volume=1_000_000.0,
+        source="alpaca_iex",
+    )
+    assert compute_effective_entry_spread_pct(q_bad_ask, max_spread_pct=0.003, price_validated=True) > 0.03
+
+    # 3) Symmetric wide spread (bid=148, price=150, ask=152) -> MUST keep wide spread!
+    q_sym = MarketQuote(
+        symbol="AAPL",
+        price=150.0,
+        bid_price=148.0,
+        ask_price=152.0,
+        spread_pct=4.0 / 150.0,
+        volume=1_000_000.0,
+        source="alpaca_iex",
+    )
+    assert compute_effective_entry_spread_pct(q_sym, max_spread_pct=0.015, price_validated=True) > 0.02
+
+    # 4) Unvalidated price -> MUST NOT bypass raw spread!
+    assert compute_effective_entry_spread_pct(q_stale_bid, max_spread_pct=0.003, price_validated=False) > 0.02
+
+    # 5) Non-IEX source (e.g. SIP) -> MUST NOT bypass raw spread!
+    q_sip = MarketQuote(
+        symbol="AAPL",
+        price=327.83,
+        bid_price=318.00,
+        ask_price=328.00,
+        spread_pct=(328.00 - 318.00) / 323.00,
+        volume=1_000_000.0,
+        source="sip",
+    )
+    assert compute_effective_entry_spread_pct(q_sip, max_spread_pct=0.003, price_validated=True) > 0.02
+
+    # 6) Tiny crossed/at-trade ask with stale low bid -> passes
+    q_crossed = MarketQuote(
+        symbol="AAPL",
+        price=327.83,
+        bid_price=310.00,
+        ask_price=327.80,
+        spread_pct=(327.80 - 310.00) / 318.90,
+        volume=1_000_000.0,
+        source="alpaca_iex",
+    )
+    assert compute_effective_entry_spread_pct(q_crossed, max_spread_pct=0.003, price_validated=True) < 0.001

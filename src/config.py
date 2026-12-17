@@ -42,6 +42,7 @@ class StrategySettings:
     peak_score_threshold: float = 70.0
     partial_take_profit_pct: float = 0.0
     runner_trailing_atr_mult: float = 0.0
+    min_runner_notional: float = 0.0
     risk_per_trade_pct: float = 0.01
     max_asset_exposure_pct: float = 0.20
     max_sector_exposure_pct: float = 0.35
@@ -50,6 +51,7 @@ class StrategySettings:
     max_capital_budget: float = 0.0
     enable_social_anomaly_sleeve: bool = False
     enable_macro_regime_scaling: bool = False
+    bear_market_max_exposure_pct: float = 0.35
     confirmation_delay_minutes: float = 2.0
     max_confirmation_delay_minutes: float = 5.0
     default_sector: str = "Technology"
@@ -96,6 +98,10 @@ class StrategySettings:
             raise ValueError("partial_take_profit_pct must be in [0, 1)")
         if self.runner_trailing_atr_mult < 0.0:
             raise ValueError("runner_trailing_atr_mult must be non-negative")
+        if self.min_runner_notional < 0.0:
+            raise ValueError("min_runner_notional must be non-negative")
+        if not 0.0 < self.bear_market_max_exposure_pct <= 1.0:
+            raise ValueError("bear_market_max_exposure_pct must be in (0, 1]")
         if not 0.0 < self.risk_per_trade_pct <= 0.05:
             raise ValueError("risk_per_trade_pct must be in (0, 0.05]")
         if not 0.0 < self.max_asset_exposure_pct <= 1.0:
@@ -217,6 +223,9 @@ def load_strategy_settings(
         runner_trailing_atr_mult=float(
             raw_data.get("runner_trailing_atr_mult", defaults.runner_trailing_atr_mult)
         ),
+        min_runner_notional=float(
+            raw_data.get("min_runner_notional", defaults.min_runner_notional)
+        ),
         risk_per_trade_pct=float(
             raw_data.get("risk_per_trade_pct", defaults.risk_per_trade_pct)
         ),
@@ -240,6 +249,9 @@ def load_strategy_settings(
         ),
         enable_macro_regime_scaling=bool(
             raw_data.get("enable_macro_regime_scaling", defaults.enable_macro_regime_scaling)
+        ),
+        bear_market_max_exposure_pct=float(
+            raw_data.get("bear_market_max_exposure_pct", defaults.bear_market_max_exposure_pct)
         ),
         confirmation_delay_minutes=float(
             raw_data.get("confirmation_delay_minutes", defaults.confirmation_delay_minutes)

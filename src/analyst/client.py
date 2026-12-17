@@ -593,6 +593,8 @@ class GeminiAnalyst:
         sec_events: Sequence[SecFilingEvent] | None = None,
         as_of: datetime | None = None,
         log_to_audit: bool = True,
+        require_velocity_spike: bool = False,
+        skip_if_non_negative_and_calm: bool = False,
     ) -> ShockEvaluationResult:
         """Classify a social/corporate shock event via Gemini with deterministic SEC 8-K override."""
         normalized_symbol = symbol.strip().upper()
@@ -634,6 +636,42 @@ class GeminiAnalyst:
             sec_events=resolved_sec,
             as_of=as_of,
         )
+
+        # Deterministic pre-filter for pre-close Trigger C: avoid wasting LLM calls
+        # when there is no news velocity spike or headlines are overwhelmingly non-negative.
+        if not anomaly_metrics.sec_8k_structural_red_flag and (
+            (require_velocity_spike and not anomaly_metrics.news_velocity_spike)
+            or (skip_if_non_negative_and_calm and anomaly_metrics.negative_headline_ratio < 0.15)
+        ):
+            skip_reason = (
+                "No news velocity spike (deterministic pre-close skip)"
+                if (require_velocity_spike and not anomaly_metrics.news_velocity_spike)
+                else f"Low negative headline ratio {anomaly_metrics.negative_headline_ratio:.2f} < 0.15 (deterministic pre-close skip)"
+            )
+            return ShockEvaluationResult(
+                ticker=normalized_symbol,
+                approved_shock_reversal=False,
+                defensive_exit_triggered=False,
+                rejection_reasons=[skip_reason],
+                defensive_reasons=[],
+                report=ShockClassificationReport(
+                    ticker=normalized_symbol,
+                    event_classification="NO_SHOCK_OR_NOISE",
+                    catalyst_category="noise",
+                    sentiment_score=0.0,
+                    confidence_score=0.0,
+                    independent_sources_count=len(sources),
+                    fundamentals_intact=True,
+                    is_contagion_or_systemic=False,
+                    manipulation_risk=False,
+                    rationale=skip_reason,
+                ),
+                anomaly_metrics=anomaly_metrics,
+                sec_override_applied=False,
+                news_count=len(items),
+                sources=sources,
+                signal_id=None,
+            )
 
         # Deterministic SEC 8-K structural override short-circuits LLM optimism
         if anomaly_metrics.sec_8k_structural_red_flag:

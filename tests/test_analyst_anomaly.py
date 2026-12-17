@@ -209,3 +209,82 @@ def test_gemini_evaluate_shock_sec_8k_override_and_transient_approval() -> None:
     assert approved is False
     assert def_trig is False
     assert any("systemic" in r for r in rej)
+
+
+def test_evaluate_shock_preclose_deterministic_short_circuit(tmp_path) -> None:
+    from unittest.mock import MagicMock
+    from src.analyst.client import GeminiAnalyst
+    from src.storage import TradingAuditStore
+
+    now_ny = datetime(2026, 12, 17, 15, 52, tzinfo=NY_TIMEZONE)
+    store = TradingAuditStore(tmp_path / "shock_skip.db")
+    mock_genai = MagicMock()
+    analyst = GeminiAnalyst(client=mock_genai, audit_store=store, api_key="test-key")
+
+    calm_news = [
+        NewsItem(
+            headline="Company announces routine conference appearance",
+            summary="No material news.",
+            source="Reuters",
+            published_at=now_ny - timedelta(hours=2),
+            provider="finnhub",
+        )
+    ]
+    # 1) require_velocity_spike=True with no spike -> 0 Gemini calls!
+    res_no_spike = analyst.evaluate_shock(
+        symbol="AMD",
+        news_items=calm_news,
+        sec_events=[],
+        as_of=now_ny,
+        log_to_audit=True,
+        require_velocity_spike=True,
+    )
+    assert res_no_spike.report.event_classification == "NO_SHOCK_OR_NOISE"
+    assert res_no_spike.signal_id is None
+    mock_genai.models.generate_content.assert_not_called()
+
+    # 2) skip_if_non_negative_and_calm=True with purely bullish spike -> 0 Gemini calls!
+    bullish_spike = [
+        NewsItem(
+            headline=f"AMD surges to record high after AI chip demand #{i}",
+            summary="Strong growth across all segments.",
+            source=f"Source{i}",
+            published_at=now_ny - timedelta(minutes=i + 1),
+            provider="finnhub",
+        )
+        for i in range(12)
+    ]
+    res_bull = analyst.evaluate_shock(
+        symbol="AMD",
+        news_items=bullish_spike,
+        sec_events=[],
+        as_of=now_ny,
+        log_to_audit=True,
+        require_velocity_spike=True,
+        skip_if_non_negative_and_calm=True,
+    )
+    assert res_bull.report.event_classification == "NO_SHOCK_OR_NOISE"
+    mock_genai.models.generate_content.assert_not_called()
+
+    # 3) SEC 8-K structural red flag ALWAYS overrides even with require_velocity_spike=True!
+    red_flag = SecFilingEvent(
+        symbol="AMD",
+        form="8-K",
+        filing_date="2026-12-17",
+        items=["4.02"],
+        is_structural_red_flag=True,
+        is_material_event=True,
+    )
+    res_sec = analyst.evaluate_shock(
+        symbol="AMD",
+        news_items=calm_news,
+        sec_events=[red_flag],
+        as_of=now_ny,
+        log_to_audit=False,
+        require_velocity_spike=True,
+        skip_if_non_negative_and_calm=True,
+    )
+    assert res_sec.sec_override_applied is True
+    assert res_sec.defensive_exit_triggered is True
+    mock_genai.models.generate_content.assert_not_called()
+    store.close()
